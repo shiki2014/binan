@@ -1,8 +1,9 @@
 // 合约交易
 const { contractAxios } = require('../axiosInstance/axiosInstance')
 const { getTradingParameterValue } = require('./tradingParameterService')
-const { buildOrderIdempotencyKey, createOrderIntent, completeOrderIntent } = require('./tradeJournalService')
+const { buildOrderIdempotencyKey, buildClientOrderId, createOrderIntent, completeOrderIntent } = require('./tradeJournalService')
 const { shouldAllowOrderByTrend } = require('./trendFilterService')
+const { sendAlertForEvent } = require('./alertService')
 require('dotenv').config();
 const TRADING_MODE = (process.env.TRADING_MODE || 'paper').toLowerCase()
 const IS_LIVE_TRADING = TRADING_MODE === 'live'
@@ -86,10 +87,13 @@ async function getLatestPrice(symbol) {
   return Number(res?.data?.price)
 }
 
-async function normalizeTriggerPrice(symbol, side, triggerPrice, bufferMultiplier = 1) {
+async function normalizeTriggerPrice(symbol, side, triggerPrice, bufferMultiplier = 1, latestPriceOverride = null) {
   const trigger = Number(triggerPrice)
   if (!Number.isFinite(trigger)) return triggerPrice
-  const latestPrice = await getLatestPrice(symbol)
+  const knownPrice = Number(latestPriceOverride)
+  const latestPrice = Number.isFinite(knownPrice) && knownPrice > 0
+    ? knownPrice
+    : await getLatestPrice(symbol)
   if (!Number.isFinite(latestPrice) || latestPrice <= 0) return trigger
 
   const stopTriggerBuffer = Number(await getTradingParameterValue('stop_trigger_buffer', DEFAULT_STOP_TRIGGER_BUFFER))
@@ -223,11 +227,13 @@ async function setMarginType(symbol, marginType) {
 }
 
 // 调整开仓杠杆
+// 返回 { ok, leverage, errorCode }，便于调用方在杠杆非法（-4028）时降档重试
 async function setLeverage(symbol, leverage) {
   if (!IS_LIVE_TRADING) {
     global.logger && global.logger.info('模拟盘跳过设置杠杆', { symbol, leverage })
-    return { data: { symbol, leverage, simulated: true } }
+    return { ok: true, leverage, data: { symbol, leverage, simulated: true } }
   }
+  let leverageError = null
   const res = await contractAxios({
     method: 'post',
     url: '/fapi/v1/leverage',
@@ -237,9 +243,64 @@ async function setLeverage(symbol, leverage) {
       timestamp: new Date().getTime()
     }
   }).catch(error => {
-    global.errorLogger('请求失败:', error?.response?.data)
+    leverageError = error
+    global.errorLogger('设置杠杆请求失败:', { symbol, leverage, detail: error?.response?.data })
   })
-  return res
+  if (res) {
+    return { ok: true, leverage, data: res.data }
+  }
+  const errorCode = getErrorCode(leverageError)
+  return {
+    ok: false,
+    leverage,
+    errorCode: Number.isFinite(errorCode) ? errorCode : null,
+    error: leverageError
+  }
+}
+
+// 设置杠杆并在 -4028（杠杆档位非法）时逐档下调，最多尝试 5 次
+async function ensureLeverage(symbol, targetLeverage) {
+  let candidate = Math.max(1, Math.floor(Number(targetLeverage) || 1))
+  const attempted = []
+  for (let attempt = 0; attempt < 5; attempt++) {
+    attempted.push(candidate)
+    const result = await setLeverage(symbol, candidate)
+    if (result.ok) {
+      return { ok: true, leverage: candidate, adjusted: candidate !== Number(targetLeverage), attempted }
+    }
+    if (result.errorCode === -4028 || result.errorCode === -1000) {
+      candidate -= 1
+      if (candidate < 1) break
+      continue
+    }
+    return { ok: false, leverage: candidate, errorCode: result.errorCode, attempted }
+  }
+  return { ok: false, leverage: candidate, errorCode: -4028, attempted }
+}
+
+// 止损触发价合法性校验：必须为正数且位于当前价的正确一侧
+// 生产环境出现过 triggerPrice=-0.032482 导致 -1102、止损挂不上而仓位裸奔
+// options.requireMarketPrice=false 时（模拟盘/拿不到行情）只做正数校验
+function validateStopPrice(triggerPrice, latestPrice, side, options = {}) {
+  const trigger = Number(triggerPrice)
+  if (!Number.isFinite(trigger) || trigger <= 0) {
+    return { ok: false, reason: 'INVALID_STOP_PRICE', details: { triggerPrice } }
+  }
+  const latest = Number(latestPrice)
+  const hasMarketPrice = Number.isFinite(latest) && latest > 0
+  if (!hasMarketPrice) {
+    if (options.requireMarketPrice === false) {
+      return { ok: true, triggerPrice: trigger, latestPrice: null }
+    }
+    return { ok: false, reason: 'LATEST_PRICE_UNAVAILABLE', details: { triggerPrice: trigger, latestPrice } }
+  }
+  if (side === 'SELL' && trigger >= latest) {
+    return { ok: false, reason: 'STOP_ON_WRONG_SIDE', details: { triggerPrice: trigger, latestPrice: latest, side } }
+  }
+  if (side === 'BUY' && trigger <= latest) {
+    return { ok: false, reason: 'STOP_ON_WRONG_SIDE', details: { triggerPrice: trigger, latestPrice: latest, side } }
+  }
+  return { ok: true, triggerPrice: trigger, latestPrice: latest }
 }
 
 // 合约下单带止损
@@ -257,6 +318,29 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
     })
     return null
   }
+  const quantityNumber = Number(quantity)
+  if (!Number.isFinite(quantityNumber) || quantityNumber <= 0) {
+    global.logger && global.logger.warn('下单数量非法，已跳过', { symbol, positionSide, quantity })
+    return null
+  }
+  // 止损价必须先校验：宁可不开仓，也不开一个挂不上止损的仓位
+  // 生产环境出现过 stopPrice=-0.032482 → 下单成功但 -1102 止损失败、旧条件单已删
+  const protectiveSide = side === 'BUY' ? 'SELL' : 'BUY'
+  const latestPrice = await getLatestPrice(symbol)
+  const stopCheck = validateStopPrice(stopPrice, latestPrice, protectiveSide, {
+    requireMarketPrice: IS_LIVE_TRADING
+  })
+  if (!stopCheck.ok) {
+    global.logger && global.logger.warn('止损价非法，已跳过本次下单（避免无止损持仓）', {
+      symbol,
+      positionSide,
+      side: protectiveSide,
+      stopPrice,
+      latestPrice,
+      reason: stopCheck.reason
+    })
+    return null
+  }
   const idempotencyKey = buildOrderIdempotencyKey({
     symbol,
     positionSide,
@@ -268,6 +352,7 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
     leverage
   })
   let intentId = ''
+  const clientOrderId = buildClientOrderId(idempotencyKey)
   const initialPayload = {
     symbol,
     side,
@@ -277,25 +362,39 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
     notional,
     stopPrice,
     leverage,
-    idempotencyKey
+    idempotencyKey,
+    clientOrderId
   }
-  const orderIntentResult = await createOrderIntent({
-    symbol,
-    positionSide,
-    side,
-    orderType: 'MARKET',
-    quantity,
-    notional,
-    stopPrice,
-    leverage,
-    requestPayload: initialPayload,
-    idempotencyKey
-  }).then(result => {
-    return result || {}
-  }).catch(error => {
-    global.errorLogger('写入下单意图失败:', error?.message || error)
-    return {}
-  })
+  // 意图写库失败时绝不继续下单：宁可不成交，也不能在没有可追溯记录的情况下把单发出去
+  let orderIntentResult
+  try {
+    orderIntentResult = await createOrderIntent({
+      symbol,
+      positionSide,
+      side,
+      orderType: 'MARKET',
+      quantity,
+      notional,
+      stopPrice,
+      leverage,
+      requestPayload: initialPayload,
+      idempotencyKey
+    })
+  } catch (error) {
+    global.errorLogger('写入下单意图失败，已拒绝本次下单:', {
+      symbol,
+      positionSide,
+      side,
+      quantity,
+      idempotencyKey,
+      clientOrderId,
+      reason: error?.message || String(error)
+    })
+    const intentError = new Error('写入下单意图失败，已拒绝本次下单')
+    intentError.code = 'ORDER_INTENT_WRITE_FAILED'
+    intentError.cause = error
+    throw intentError
+  }
   intentId = String(orderIntentResult.intentId || '')
   if (orderIntentResult.duplicated) {
     const duplicate = orderIntentResult.duplicateOrder || {}
@@ -323,8 +422,8 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
   }
 
   if (!IS_LIVE_TRADING) {
-    const simulatedRes = { data: { symbol, positionSide, quantity, stopPrice, leverage, simulated: true } }
-    global.logger && global.logger.info('模拟盘下单', { symbol, positionSide, quantity, stopPrice, leverage })
+    const simulatedRes = { data: { symbol, positionSide, quantity, stopPrice, leverage, clientOrderId, simulated: true } }
+    global.logger && global.logger.info('模拟盘下单', { symbol, positionSide, quantity, stopPrice, leverage, clientOrderId })
     if (intentId) {
       completeOrderIntent(intentId, {
         status: 'simulated',
@@ -350,15 +449,38 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
       await setMarginType(symbol, 'ISOLATED')
       global.logger.info('逐全仓模式设置成功', symbol)
     }
-    await setLeverage(symbol, leverage)
-    global.logger.info('杠杆设置成功', symbol)
+    // 杠杆档位非法（-4028）时逐档下调；仍失败则不带着未知杠杆下单
+    const leverageResult = await ensureLeverage(symbol, leverage)
+    if (!leverageResult.ok) {
+      global.errorLogger('杠杆设置失败，已跳过本次下单:', {
+        symbol,
+        targetLeverage: leverage,
+        attempted: leverageResult.attempted,
+        errorCode: leverageResult.errorCode
+      })
+      await sendAlertForEvent({
+        level: 'warn',
+        category: 'leverage_setup_failed',
+        message: `${symbol} 杠杆设置失败，已跳过下单`,
+        payload: { symbol, targetLeverage: leverage, attempted: leverageResult.attempted, errorCode: leverageResult.errorCode }
+      }).catch(() => {})
+      return null
+    }
+    if (leverageResult.adjusted) {
+      global.logger.warn(`${symbol} 杠杆已自动下调`, {
+        target: leverage,
+        applied: leverageResult.leverage,
+        attempted: leverageResult.attempted
+      })
+    }
+    global.logger.info('杠杆设置成功', { symbol, leverage: leverageResult.leverage })
     const orderPayload = {
       symbol,
       side, // BUY or SELL
       positionSide, // LONG 做多或 SHORT做空
       type: 'MARKET', // 订单类型 LIMIT, MARKET, STOP, TAKE_PROFIT, STOP_MARKET, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET
-      timestamp: new Date().getTime(),
-      quantity // 下单数量
+      quantity, // 下单数量
+      newClientOrderId: clientOrderId // 交易所侧幂等键：同窗口重复提交会以 -2022 拒绝
     }
     res = await contractAxios({
       method: 'post',
@@ -387,10 +509,47 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
       }
     }
 
+    // 交易所判定 clientOrderId 重复：说明这一单此前已经递交过（多为超时重连场景），
+    // 按“已下单”处理，不再重复提交；保留 success + 空 orderId 供对账任务标记出来人工核对
+    if (!res && getErrorCode(orderError) === -2022) {
+      global.errorLogger('交易所判定 clientOrderId 重复，按已下单处理，请人工核对成交:', {
+        symbol,
+        positionSide,
+        clientOrderId,
+        idempotencyKey
+      })
+      res = {
+        data: {
+          symbol,
+          positionSide,
+          clientOrderId,
+          duplicatedOnExchange: true
+        }
+      }
+    }
+
     if (res) {
-      global.logger.info('下单成功', {symbol, quantity, stopPrice})
-      await deleteSetStopPrice(symbol)
-      await setStopPrice(symbol, positionSide, stopPrice)
+      global.logger.info('下单成功', { symbol, quantity, stopPrice, clientOrderId })
+      // 只替换与本仓位冲突的条件单，失败时回滚；不再整对清空全部条件单。
+      // 单独 try/catch：止损环节的任何异常都不能把“已成交”的意图改写成 failed
+      try {
+        const stopResult = await setStopPrice(symbol, positionSide, stopPrice)
+        if (!stopResult || !stopResult.ok) {
+          global.errorLogger('下单成功但止损挂单未完成，请立即人工处理:', {
+            symbol,
+            positionSide,
+            stopPrice,
+            detail: stopResult
+          })
+        }
+      } catch (stopError) {
+        global.errorLogger('下单成功但止损流程异常，请立即人工处理:', {
+          symbol,
+          positionSide,
+          stopPrice,
+          reason: stopError?.message || String(stopError)
+        })
+      }
     }
   } catch (error) {
     orderError = orderError || error
@@ -412,9 +571,10 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
   return res
 }
 
-// 删除全部条件单
+// ⚠️ 危险接口：会清空该交易对下“全部”条件单（含反向持仓的止损与止盈）。
+// 下单/调仓流程禁止使用，仅保留给人工应急清场；请改用 setStopPrice 做精确替换。
 async function deleteSetStopPrice(symbol) {
-  console.log('删除全部条件单', symbol)
+  global.logger && global.logger.warn('deleteSetStopPrice 将清空该交易对全部条件单', { symbol })
   if (!IS_LIVE_TRADING){
     return {}
   }
@@ -434,48 +594,136 @@ async function deleteSetStopPrice(symbol) {
   return res
 }
 
-// 设置修改止损止盈价格
+// 止损缺失/回滚告警：走 Webhook（若配置），同时落错误日志便于控制台可见
+async function notifyStopLossIssue({ symbol, positionSide, stopPrice, rolledBack, errorCode, reason }) {
+  const summary = rolledBack
+    ? `${symbol} 止损更新失败，已回滚为原止损，请人工确认`
+    : `${symbol} 止损缺失，当前仓位无保护，请立即人工处理`
+  global.errorLogger(summary, {
+    symbol,
+    positionSide,
+    stopPrice,
+    rolledBack: Boolean(rolledBack),
+    errorCode: errorCode ?? null,
+    reason: reason || ''
+  })
+  await sendAlertForEvent({
+    level: rolledBack ? 'warn' : 'error',
+    category: rolledBack ? 'stop_loss_rollback' : 'stop_loss_missing',
+    message: summary,
+    payload: {
+      symbol,
+      positionSide,
+      stopPrice,
+      rolledBack: Boolean(rolledBack),
+      errorCode: errorCode ?? null,
+      reason: reason || ''
+    }
+  }).catch(() => {})
+}
+
+// 设置/替换止损（只处理与本仓位冲突的条件单）
+// 交易所不允许同方向存在第二个 closePosition 条件单（-4130），因此无法做到“先挂新再撤旧”；
+// 这里采用“快照旧止损 -> 只撤冲突单 -> 挂新单 -> 失败立即回滚并告警”的顺序，
+// 相比原先“整对清空全部条件单再挂”显著缩小了裸奔窗口。
 async function setStopPrice(symbol, positionSide, stopPrice) {
-  if (!IS_LIVE_TRADING){
-    return {}
+  if (!IS_LIVE_TRADING) {
+    return { ok: true, simulated: true, stopPrice }
   }
   const side = positionSide == 'LONG' ? 'SELL' : 'BUY'
-  let normalizedStopPrice = await normalizeTriggerPrice(symbol, side, stopPrice)
+
+  // 先校验再动现有条件单：非法止损不能触发“先撤旧单”的流程
+  const latestPrice = await getLatestPrice(symbol)
+  const inputCheck = validateStopPrice(stopPrice, latestPrice, side)
+  if (!inputCheck.ok) {
+    global.logger && global.logger.warn('止损触发价非法，跳过本次止损设置（现有条件单保持不变）', {
+      symbol,
+      positionSide,
+      side,
+      stopPrice,
+      latestPrice,
+      reason: inputCheck.reason
+    })
+    return {
+      ok: false,
+      skipped: true,
+      reason: inputCheck.reason,
+      stopPrice,
+      latestPrice
+    }
+  }
+
+  let normalizedStopPrice = await normalizeTriggerPrice(symbol, side, stopPrice, 1, latestPrice)
   if (Number(normalizedStopPrice) !== Number(stopPrice)) {
     global.logger.warn(`${symbol} 止损触发价已按当前价格修正: ${stopPrice} -> ${normalizedStopPrice}`)
   }
-  async function clearClosePositionConflictOrders() {
+  const normalizedCheck = validateStopPrice(normalizedStopPrice, latestPrice, side)
+  if (!normalizedCheck.ok) {
+    global.logger && global.logger.warn('止损触发价修正后仍非法，跳过本次止损设置', {
+      symbol,
+      positionSide,
+      side,
+      stopPrice: normalizedStopPrice,
+      latestPrice,
+      reason: normalizedCheck.reason
+    })
+    return {
+      ok: false,
+      skipped: true,
+      reason: normalizedCheck.reason,
+      stopPrice: normalizedStopPrice,
+      latestPrice
+    }
+  }
+
+  function pickAlgoId(order) {
+    return order.algoId || order.algoid || order.orderId
+  }
+
+  function pickTriggerPrice(order) {
+    const value = Number(order.triggerPrice || order.stopPrice)
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
+
+  // 只取与本仓位真正冲突的条件单（同 positionSide、同方向、closePosition）
+  async function snapshotConflictOrders() {
     const openAlgoOrders = await getOpenAlgoOrders(symbol)
     if (!Array.isArray(openAlgoOrders) || !openAlgoOrders.length) {
-      return 0
+      return []
     }
     const targetPositionSide = normalizeText(positionSide)
     const targetSide = normalizeText(side)
-    const conflictOrders = openAlgoOrders.filter(item => {
-      if (!isTrueLike(item.closePosition)) return false
-      const itemPositionSide = normalizeText(item.positionSide)
-      const itemSide = normalizeText(item.side)
-      const positionSideMatched = !itemPositionSide || itemPositionSide === targetPositionSide
-      const sideMatched = !itemSide || itemSide === targetSide
-      return positionSideMatched && sideMatched
-    })
-    if (!conflictOrders.length) {
-      return 0
-    }
-    for (const order of conflictOrders) {
-      const algoid = order.algoId || order.algoid || order.orderId
-      if (!algoid) continue
-      await deleteAlgoOrder(symbol, algoid)
-    }
-    global.logger.info(`${symbol} 清理冲突条件单成功`, {
-      positionSide,
-      side,
-      count: conflictOrders.length
-    })
-    return conflictOrders.length
+    return openAlgoOrders
+      .filter(item => {
+        if (!isTrueLike(item.closePosition)) return false
+        const itemPositionSide = normalizeText(item.positionSide)
+        const itemSide = normalizeText(item.side)
+        const positionSideMatched = !itemPositionSide || itemPositionSide === targetPositionSide
+        const sideMatched = !itemSide || itemSide === targetSide
+        return positionSideMatched && sideMatched
+      })
+      .map(item => ({
+        algoId: pickAlgoId(item),
+        positionSide: item.positionSide || positionSide,
+        side: item.side || side,
+        triggerPrice: pickTriggerPrice(item)
+      }))
   }
 
-  async function placeStopOrder(triggerPrice) {
+  async function deleteConflictOrders(conflicts) {
+    let deleted = 0
+    for (const order of conflicts) {
+      if (!order.algoId) continue
+      const result = await deleteAlgoOrder(symbol, order.algoId)
+      if (result !== undefined) deleted += 1
+    }
+    if (conflicts.length) {
+      global.logger.info(`${symbol} 已撤销冲突条件单`, { positionSide, side, total: conflicts.length, deleted })
+    }
+    return deleted
+  }
+
+  async function placeStopOrder(triggerPrice, target = {}) {
     let orderError = null
     const orderRes = await contractAxios({
       method: 'post',
@@ -483,11 +731,10 @@ async function setStopPrice(symbol, positionSide, stopPrice) {
       data: {
         algoType: 'CONDITIONAL',
         symbol,
-        positionSide,
-        side,
+        positionSide: target.positionSide || positionSide,
+        side: target.side || side,
         type: 'STOP_MARKET',
         closePosition: true,
-        timestamp: new Date().getTime(),
         triggerPrice
       }
     }).catch(error => {
@@ -497,16 +744,42 @@ async function setStopPrice(symbol, positionSide, stopPrice) {
     return { orderRes, orderError }
   }
 
-  await clearClosePositionConflictOrders()
+  // 回滚：把刚才撤掉的旧止损按原触发价挂回去
+  async function restoreConflictOrders(conflicts) {
+    const restorable = conflicts.filter(item => item.triggerPrice)
+    if (!restorable.length) return { restored: 0, missing: conflicts.length }
+    let restored = 0
+    for (const order of restorable) {
+      const { orderRes } = await placeStopOrder(order.triggerPrice, order)
+      if (orderRes) restored += 1
+    }
+    if (restored) {
+      global.logger.warn(`${symbol} 止损挂单失败，已回滚原止损`, { positionSide, side, restored })
+    }
+    return { restored, missing: restorable.length - restored }
+  }
+
+  const conflicts = await snapshotConflictOrders()
+  let deletedCount = 0
+  if (conflicts.length) {
+    deletedCount = await deleteConflictOrders(conflicts)
+  }
+
   let { orderRes: res, orderError: stopError } = await placeStopOrder(normalizedStopPrice)
 
+  // 并发场景下可能仍有残留冲突单，再撤一次并重挂
   if (!res && getErrorCode(stopError) === -4130) {
-    await clearClosePositionConflictOrders()
+    const remaining = await snapshotConflictOrders()
+    if (remaining.length) {
+      deletedCount += await deleteConflictOrders(remaining)
+      conflicts.push(...remaining)
+    }
     const retryByConflict = await placeStopOrder(normalizedStopPrice)
     res = retryByConflict.orderRes
     stopError = retryByConflict.orderError
   }
 
+  // 触发价离市价过近：二次修正后重试
   if (!res && getErrorCode(stopError) === -2021) {
     const retryStopPrice = await normalizeTriggerPrice(symbol, side, normalizedStopPrice, 2)
     if (Number(retryStopPrice) !== Number(normalizedStopPrice)) {
@@ -514,17 +787,61 @@ async function setStopPrice(symbol, positionSide, stopPrice) {
       const retryRes = await placeStopOrder(retryStopPrice)
       res = retryRes.orderRes
       stopError = retryRes.orderError
-      if (!res && getErrorCode(stopError) === -4130) {
-        await clearClosePositionConflictOrders()
-        const retryAfterClear = await placeStopOrder(retryStopPrice)
-        res = retryAfterClear.orderRes
+      if (res) {
+        normalizedStopPrice = retryStopPrice
       }
     }
   }
+
   if (res) {
-    global.logger.info('修改止损止盈成功', {symbol,stopPrice: normalizedStopPrice})
+    global.logger.info('设置止损成功', {
+      symbol,
+      positionSide,
+      stopPrice: normalizedStopPrice,
+      replacedConflicts: deletedCount
+    })
+    return { ok: true, stopPrice: normalizedStopPrice, replacedConflicts: deletedCount }
   }
-  return res
+
+  // -4509：挂条件单时已无持仓（仓位刚被平掉），属良性，不回滚也不告警
+  const errorCode = getErrorCode(stopError)
+  if (errorCode === -4509) {
+    global.logger && global.logger.info('挂止损时已无持仓，跳过', {
+      symbol,
+      positionSide,
+      stopPrice: normalizedStopPrice,
+      errorCode
+    })
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'NO_POSITION',
+      stopPrice: normalizedStopPrice,
+      errorCode
+    }
+  }
+
+  // 挂单失败：把撤掉的旧止损补回去，避免仓位长时间无保护
+  const restoreResult = conflicts.length ? await restoreConflictOrders(conflicts) : { restored: 0, missing: 0 }
+  const rolledBack = restoreResult.restored > 0 && restoreResult.missing === 0
+  await notifyStopLossIssue({
+    symbol,
+    positionSide,
+    stopPrice: normalizedStopPrice,
+    rolledBack,
+    errorCode: Number.isFinite(errorCode) ? errorCode : null,
+    reason: stopError?.response?.data?.msg || stopError?.message || ''
+  })
+
+  return {
+    ok: false,
+    stopPrice: normalizedStopPrice,
+    replacedConflicts: deletedCount,
+    rolledBack,
+    restoredCount: restoreResult.restored,
+    errorCode: Number.isFinite(errorCode) ? errorCode : null,
+    error: stopError
+  }
 }
 
 // 获取全部挂单
@@ -725,6 +1042,140 @@ async function deleteListenKey() {
 }
 
 
+// ==================== 管理台手工操作 ====================
+// 24 小时行情（最新价、涨跌幅、高低、成交额）
+async function getTicker24h(symbol) {
+  const res = await contractAxios({
+    method: 'get',
+    url: '/fapi/v1/ticker/24hr',
+    params: { symbol }
+  })
+  const data = (res && res.data) || {}
+  return {
+    symbol,
+    lastPrice: Number(data.lastPrice) || 0,
+    priceChangePercent: Number(data.priceChangePercent) || 0,
+    highPrice: Number(data.highPrice) || 0,
+    lowPrice: Number(data.lowPrice) || 0,
+    quoteVolume: Number(data.quoteVolume) || 0
+  }
+}
+
+// 买一/卖一，用于"对手价""排队价"平仓
+async function getBookTicker(symbol) {
+  const res = await contractAxios({
+    method: 'get',
+    url: '/fapi/v1/ticker/bookTicker',
+    params: { symbol }
+  })
+  const data = (res && res.data) || {}
+  return {
+    symbol,
+    bidPrice: Number(data.bidPrice) || 0,
+    bidQty: Number(data.bidQty) || 0,
+    askPrice: Number(data.askPrice) || 0,
+    askQty: Number(data.askQty) || 0
+  }
+}
+
+/**
+ * 平仓下单
+ * orderType:
+ *   market        市价（吃单，立即成交）
+ *   limit         限价（可配合 postOnly 只做 Maker）
+ *   counterparty  对手价（卖=买一 / 买=卖一，通常立即成交）
+ *   queue         排队价（卖=卖一 / 买=买一，挂在同侧，赚 Maker 手续费）
+ */
+async function closePositionMarket({ symbol, positionSide, quantity, orderType = 'market', limitPrice, postOnly = false, clientOrderId }) {
+  const side = positionSide === 'LONG' ? 'SELL' : 'BUY'
+  const type = String(orderType || 'market').toLowerCase()
+  const payload = { symbol, side, positionSide, type: 'MARKET', quantity }
+  if (!positionSide || positionSide === 'BOTH') payload.reduceOnly = true
+
+  if (type !== 'market') {
+    let price = Number(limitPrice)
+    if (!Number.isFinite(price) || price <= 0) {
+      const ticker = await getBookTicker(symbol)
+      if (type === 'counterparty') {
+        price = side === 'SELL' ? ticker.bidPrice : ticker.askPrice
+      } else if (type === 'queue') {
+        price = side === 'SELL' ? ticker.askPrice : ticker.bidPrice
+      }
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new Error('无法确定平仓价格，请手动输入限价')
+    }
+    payload.type = 'LIMIT'
+    payload.price = price
+    // GTX = 只做 Maker，如果价格会立即成交则被交易所拒绝（保证不吃单）
+    payload.timeInForce = postOnly ? 'GTX' : 'GTC'
+  }
+
+  if (clientOrderId) payload.newClientOrderId = clientOrderId
+  const res = await contractAxios({ method: 'post', url: '/fapi/v1/order', data: payload })
+  return res && res.data
+}
+
+// 加仓：市价单，方向与持仓一致
+async function openPositionMarket({ symbol, positionSide, quantity, clientOrderId }) {
+  const side = positionSide === 'LONG' ? 'BUY' : 'SELL'
+  const payload = { symbol, side, positionSide, type: 'MARKET', quantity }
+  if (clientOrderId) payload.newClientOrderId = clientOrderId
+  const res = await contractAxios({ method: 'post', url: '/fapi/v1/order', data: payload })
+  return res && res.data
+}
+
+// 更新止盈：只撤同方向的旧止盈单，保留止损
+async function setTakeProfitPrice({ symbol, positionSide, price, clientOrderId }) {
+  if (!IS_LIVE_TRADING) {
+    return { ok: true, simulated: true, price }
+  }
+  const side = positionSide == 'LONG' ? 'SELL' : 'BUY'
+  const latestPrice = await getLatestPrice(symbol)
+  const targetPrice = Number(price)
+  if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+    return { ok: false, reason: '止盈价必须为正数', latestPrice }
+  }
+  if (side === 'SELL' && targetPrice <= latestPrice) {
+    return { ok: false, reason: `多单止盈价必须高于现价(${latestPrice})`, latestPrice }
+  }
+  if (side === 'BUY' && targetPrice >= latestPrice) {
+    return { ok: false, reason: `空单止盈价必须低于现价(${latestPrice})`, latestPrice }
+  }
+
+  const openAlgoOrders = await getOpenAlgoOrders(symbol)
+  const targets = (openAlgoOrders || []).filter(item => {
+    const type = normalizeText(item.type || item.orderType)
+    if (!type.includes('TAKE_PROFIT')) return false
+    if (!isTrueLike(item.closePosition)) return false
+    const itemPositionSide = normalizeText(item.positionSide)
+    const itemSide = normalizeText(item.side)
+    return (!itemPositionSide || itemPositionSide === normalizeText(positionSide))
+      && (!itemSide || itemSide === normalizeText(side))
+  })
+
+  let removed = 0
+  for (const order of targets) {
+    const algoId = order.algoId || order.algoid || order.orderId
+    if (!algoId) continue
+    const result = await deleteAlgoOrder(symbol, algoId)
+    if (result !== undefined) removed += 1
+  }
+
+  const payload = {
+    symbol,
+    side,
+    positionSide,
+    type: 'TAKE_PROFIT_MARKET',
+    stopPrice: targetPrice,
+    closePosition: true,
+    workingType: 'MARK_PRICE'
+  }
+  if (clientOrderId) payload.newClientOrderId = clientOrderId
+  const res = await contractAxios({ method: 'post', url: '/fapi/v1/order', data: payload })
+  return { ok: true, removed, data: res && res.data, latestPrice }
+}
+
 module.exports = {
   getServiceTime,
   getKlines,
@@ -745,5 +1196,12 @@ module.exports = {
   getOneOpenOrders,
   getOpenOrders,
   getOpenAlgoOrders,
-  getListenKey
+  getListenKey,
+  validateStopPrice,
+  getTicker24h,
+  getBookTicker,
+  getLatestPrice,
+  closePositionMarket,
+  openPositionMarket,
+  setTakeProfitPrice
 };

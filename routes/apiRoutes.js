@@ -1,6 +1,7 @@
 const express = require('express');
 const apiController = require('../controllers/apiController');
 const systemController = require('../controllers/systemController');
+const positionActionController = require('../controllers/positionActionController');
 
 const router = express.Router();
 
@@ -10,6 +11,8 @@ router.get('/errorLog', apiController.getErrorLog);
 router.get('/users',  apiController.getUsers);
 router.get('/positions',  apiController.getPositions);
 router.get('/orders/open',  apiController.getOpenOrderList);
+router.post('/position/action', positionActionController.runPositionAction);
+router.get('/market/quote', positionActionController.getMarketQuote);
 router.get('/klines/:symbol', apiController.getSymbolKlines);
 router.get('/system/overview', systemController.getSystemOverview);
 router.get('/system/settings', systemController.getSystemSettings);
