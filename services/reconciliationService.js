@@ -1,5 +1,5 @@
 const { all, get, run } = require('../core/dbClient')
-const { mirrorMonitorEventToRiskEvent, writePositionSnapshotRows } = require('./tradeJournalService')
+const { mirrorMonitorEventToRiskEvent } = require('./tradeJournalService')
 const { minutesAgo, hoursAgo } = require('../utils/timeUtils')
 
 let reconciliationTimer = null
@@ -57,16 +57,19 @@ async function emitReconciliationEvent(level, category, message, payload) {
 async function checkPositionSnapshotConsistency(limit = 80) {
   const maxRows = Math.min(Math.max(toInt(limit, 80), 10), 200)
   const cutoff = hoursAgo(24)
+
+  // 持仓明细现在按“整点”落库（不是每份账户快照都写），
+  // 因此不能用 LEFT JOIN 判断“缺行”，那样几乎每份快照都会被误判。
+  // 改为：只核对确实写了明细的快照，行数是否等于当时的持仓数。
   const rows = await all(
     `
     SELECT
       s.id AS snapshot_id,
       s.open_positions AS open_positions,
       COUNT(p.id) AS position_rows,
-      s.payload AS payload,
       s.created_at
     FROM account_snapshots s
-    LEFT JOIN position_snapshots p ON p.snapshot_id = s.id
+    JOIN position_snapshots p ON p.snapshot_id = s.id
     WHERE s.created_at >= ?
     GROUP BY s.id
     ORDER BY s.id DESC
@@ -75,41 +78,27 @@ async function checkPositionSnapshotConsistency(limit = 80) {
     [cutoff, maxRows]
   )
   const mismatches = rows.filter(item => Number(item.open_positions || 0) !== Number(item.position_rows || 0))
-  let repaired = 0
-  for (const item of mismatches) {
-    const payload = parsePayload(item.payload)
-    const positions = payload && Array.isArray(payload.positions) ? payload.positions : []
-    if (!positions.length) continue
-    try {
-      await writePositionSnapshotRows(item.snapshot_id, positions)
-      repaired += 1
-    } catch (error) {
-      global.errorLogger && global.errorLogger('修复 position_snapshots 失败:', error?.message || error)
-    }
-  }
 
-  const rowsAfter = await all(
+  // 覆盖率：最近 24 小时里，有多少个整点写了持仓明细（正常情况下应接近 24）
+  const coverage = await get(
     `
-    SELECT
-      s.id AS snapshot_id,
-      s.open_positions AS open_positions,
-      COUNT(p.id) AS position_rows,
-      s.created_at
+    SELECT COUNT(DISTINCT substr(s.created_at, 1, 13)) AS hours_with_positions
     FROM account_snapshots s
-    LEFT JOIN position_snapshots p ON p.snapshot_id = s.id
+    JOIN position_snapshots p ON p.snapshot_id = s.id
     WHERE s.created_at >= ?
-    GROUP BY s.id
-    ORDER BY s.id DESC
-    LIMIT ?
     `,
-    [cutoff, maxRows]
+    [cutoff]
   )
-  const mismatchesAfter = rowsAfter.filter(item => Number(item.open_positions || 0) !== Number(item.position_rows || 0))
+
   return {
-    checked: rowsAfter.length,
-    mismatches: mismatchesAfter.length,
-    repaired,
-    sample: mismatchesAfter.slice(0, 10)
+    checked: rows.length,
+    mismatches: mismatches.length,
+    hoursWithPositions: Number(coverage && coverage.hours_with_positions || 0),
+    sample: mismatches.slice(0, 5).map(item => ({
+      snapshotId: item.snapshot_id,
+      openPositions: Number(item.open_positions || 0),
+      positionRows: Number(item.position_rows || 0)
+    }))
   }
 }
 
@@ -275,5 +264,6 @@ function stopReconciliationMonitor() {
 module.exports = {
   startReconciliationMonitor,
   stopReconciliationMonitor,
-  runReconciliationOnce
+  runReconciliationOnce,
+  checkPositionSnapshotConsistency
 }

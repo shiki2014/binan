@@ -4,7 +4,8 @@ const { getSettings } = require('./systemSettingsService')
 const { getRuntimeChainStatus } = require('./runtimeChainService')
 const { sendAlertForEvent } = require('./alertService')
 const { writePositionSnapshotRows, mirrorMonitorEventToRiskEvent } = require('./tradeJournalService')
-const { formatDbDate, minutesAgo, daysAgo } = require('../utils/timeUtils')
+const { formatDbDate, minutesAgo, daysAgo, getBucketStart } = require('../utils/timeUtils')
+const { getRuntimeStateSync, setRuntimeState } = require('./runtimeDataService')
 
 let monitorTimer = null
 let monitorRunning = false
@@ -13,6 +14,8 @@ const MAX_RECENT_SNAPSHOT_LIMIT = 2000
 const DEFAULT_TREND_MAX_POINTS = 1000
 const MAX_TREND_MAX_POINTS = 1000
 const TREND_DIRECT_FETCH_LIMIT = 2000
+// 持仓明细只在每个整点写一份：账户快照保留 5 分钟粒度，持仓明细保留小时粒度
+const POSITION_SNAPSHOT_HOUR_KEY = 'position_snapshot_last_hour'
 
 function toNumber(value, defaultValue = 0) {
   const num = Number(value)
@@ -58,7 +61,8 @@ function parseTrendRangeDays(range) {
   if (value === '7d') return 7
   if (value === '30d') return 30
   if (value === '90d') return 90
-  return 0
+  if (value === '1y' || value === '365d' || value === '12m') return 365
+  return 0 // 'all' / 空：从最早的数据开始
 }
 
 function downsampleRows(rows, maxPoints) {
@@ -129,6 +133,12 @@ async function addEvent(level, category, message, payload = null) {
   })
 }
 
+function shouldWritePositionSnapshot(nowMs = Date.now()) {
+  const bucket = getBucketStart(new Date(nowMs), 'hour')
+  const lastBucket = String(getRuntimeStateSync(POSITION_SNAPSHOT_HOUR_KEY, '') || '')
+  return bucket !== lastBucket
+}
+
 async function shouldEmitRiskAlert() {
   return shouldEmitCategory('risk_ratio_high', 10)
 }
@@ -160,6 +170,9 @@ async function collectSystemSnapshot() {
   }
 
   const snapshot = buildSnapshotFromAccount(account)
+  // payload 只写 NULL：这份 { assets, positions } JSON 平均 22.5KB，
+  // 曾被每 60 秒写一次（约 32MB/天、历史累计 900MB+），但没有任何查询读取它；
+  // 持仓明细已经由 writePositionSnapshotRows 规范化写入 position_snapshots。
   const insertResult = await run(
     `
     INSERT INTO account_snapshots(
@@ -170,7 +183,7 @@ async function collectSystemSnapshot() {
       position_notional,
       risk_ratio,
       payload
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL)
     `,
     [
       snapshot.walletBalance,
@@ -178,14 +191,16 @@ async function collectSystemSnapshot() {
       snapshot.marginBalance,
       snapshot.openPositions,
       snapshot.positionNotional,
-      snapshot.riskRatio,
-      JSON.stringify(snapshot.payload)
+      snapshot.riskRatio
     ]
   )
-  if (insertResult && insertResult.lastID) {
-    writePositionSnapshotRows(insertResult.lastID, snapshot.payload.positions).catch(error => {
-      global.errorLogger && global.errorLogger('写入持仓快照失败:', error?.message || error)
-    })
+  if (insertResult && insertResult.lastID && shouldWritePositionSnapshot()) {
+    const bucket = getBucketStart(new Date(), 'hour')
+    writePositionSnapshotRows(insertResult.lastID, snapshot.payload.positions)
+      .then(() => setRuntimeState(POSITION_SNAPSHOT_HOUR_KEY, bucket))
+      .catch(error => {
+        global.errorLogger && global.errorLogger('写入持仓快照失败:', error?.message || error)
+      })
   }
 
   const settings = await getSettings()
@@ -231,114 +246,122 @@ async function getRecentSnapshots(limit = 50) {
   )
 }
 
+const SNAPSHOT_TREND_COLUMNS = 'wallet_balance, unrealized_pnl, margin_balance, open_positions, position_notional, risk_ratio'
+const RAW_TREND_DAYS = 30
+const HOURLY_TREND_DAYS = 365
+
+function maxDbDate(a, b) {
+  if (!a) return b || ''
+  if (!b) return a
+  return a >= b ? a : b
+}
+
+function minDbDate(a, b) {
+  if (!a) return b || ''
+  if (!b) return a
+  return a <= b ? a : b
+}
+
+async function getEarliestTrendTime() {
+  const row = await get(
+    `
+    SELECT MIN(min_start) AS min_start
+    FROM (
+      SELECT MIN(created_at) AS min_start FROM account_snapshots
+      UNION ALL
+      SELECT MIN(bucket_start) AS min_start FROM account_snapshot_rollups WHERE bucket_type = 'day'
+      UNION ALL
+      SELECT MIN(bucket_start) AS min_start FROM account_snapshot_rollups WHERE bucket_type = 'hour'
+    ) t
+    `
+  ).catch(() => null)
+  const value = row && row.min_start ? String(row.min_start) : ''
+  return value ? value.slice(0, 19) : ''
+}
+
+async function queryRawTrendRows(from, to) {
+  if (!from || !to || from > to) return []
+  return all(
+    `
+    SELECT ${SNAPSHOT_TREND_COLUMNS}, created_at
+    FROM account_snapshots
+    WHERE created_at >= ? AND created_at <= ?
+    ORDER BY created_at ASC
+    `,
+    [from, to]
+  )
+}
+
+async function queryRollupTrendRows(bucketType, from, to) {
+  if (!from || !to || from > to) return []
+  return all(
+    `
+    SELECT ${SNAPSHOT_TREND_COLUMNS}, margin_balance_min, margin_balance_max, sample_count,
+           bucket_start AS created_at
+    FROM account_snapshot_rollups
+    WHERE bucket_type = ? AND bucket_start >= ? AND bucket_start <= ?
+    ORDER BY bucket_start ASC
+    `,
+    [bucketType, from, to]
+  )
+}
+
+function sortTrendRows(rows) {
+  return rows.slice().sort((a, b) => {
+    const ta = String(a && a.created_at || '')
+    const tb = String(b && b.created_at || '')
+    return ta.localeCompare(tb)
+  })
+}
+
+/**
+ * 保证金趋势：按时间远近选择数据源
+ *   近 30 天   → account_snapshots（5 分钟原始）
+ *   30~365 天  → 小时聚合
+ *   365 天以前 → 日聚合（永久保留，可回看十年以上）
+ */
 async function getSnapshotTrend(options = {}) {
   const maxPoints = clampInteger(options.maxPoints, DEFAULT_TREND_MAX_POINTS, 1, MAX_TREND_MAX_POINTS)
+  const explicitStart = normalizeDbDate(options.startDate)
+  const explicitEnd = normalizeDbDate(options.endDate, { endOfDay: true })
+
+  // 显式时间区间：保持旧行为（只查原始表），避免影响既有调用方
+  if (explicitStart || explicitEnd) {
+    const from = explicitStart || ''
+    const to = explicitEnd || ''
+    const rows = await queryRawTrendRows(from, to)
+    if (!rows.length) return []
+    const sliced = maxPoints === 1 ? [rows[rows.length - 1]] : downsampleRows(rows, maxPoints)
+    return sliced.reverse()
+  }
+
   const rangeDays = parseTrendRangeDays(options.range)
-  const startDate = normalizeDbDate(options.startDate) || (rangeDays ? daysAgo(rangeDays) : '')
-  const endDate = normalizeDbDate(options.endDate, { endOfDay: true }) || (startDate ? formatDbDate() : '')
-  const clauses = []
-  const params = []
+  const nowMs = Date.now()
+  const nowText = formatDbDate(new Date(nowMs))
+  const startText = rangeDays > 0 ? daysAgo(rangeDays) : await getEarliestTrendTime()
+  if (!startText) return []
 
-  if (startDate) {
-    clauses.push('created_at >= ?')
-    params.push(startDate)
+  const rawCutoff = daysAgo(RAW_TREND_DAYS)
+  const hourlyCutoff = daysAgo(HOURLY_TREND_DAYS)
+
+  const rawFrom = maxDbDate(startText, rawCutoff)
+  const hourlyFrom = maxDbDate(startText, hourlyCutoff)
+  const hourlyTo = minDbDate(rawCutoff, nowText)
+  const dailyTo = minDbDate(hourlyCutoff, nowText)
+
+  const rows = []
+  if (dailyTo && startText <= dailyTo) {
+    rows.push(...await queryRollupTrendRows('day', startText, dailyTo))
   }
-  if (endDate) {
-    clauses.push('created_at <= ?')
-    params.push(endDate)
+  if (hourlyTo && hourlyFrom <= hourlyTo) {
+    rows.push(...await queryRollupTrendRows('hour', hourlyFrom, hourlyTo))
   }
+  rows.push(...await queryRawTrendRows(rawFrom, nowText))
 
-  const whereClause = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
-  const countRow = await get(
-    `
-    SELECT COUNT(*) AS total, MIN(id) AS min_id, MAX(id) AS max_id
-    FROM account_snapshots
-    ${whereClause}
-    `,
-    params
-  )
-  const total = Number(countRow?.total || 0)
-  if (!total) return []
-
-  if (maxPoints === 1) {
-    return all(
-      `
-      SELECT id, wallet_balance, unrealized_pnl, margin_balance, open_positions, position_notional, risk_ratio, created_at
-      FROM account_snapshots
-      ${whereClause}
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1
-      `,
-      params
-    )
-  }
-
-  if (total <= TREND_DIRECT_FETCH_LIMIT) {
-    const rows = await all(
-      `
-      SELECT id, wallet_balance, unrealized_pnl, margin_balance, open_positions, position_notional, risk_ratio, created_at
-      FROM account_snapshots
-      ${whereClause}
-      ORDER BY id ASC
-      `,
-      params
-    )
-    return downsampleRows(rows, maxPoints).reverse()
-  }
-
-  const minId = Number(countRow?.min_id || 0)
-  const maxId = Number(countRow?.max_id || 0)
-  if (!Number.isFinite(minId) || !Number.isFinite(maxId) || minId <= 0 || maxId <= 0 || minId > maxId) {
-    return []
-  }
-
-  const targetCount = Math.min(maxPoints, total)
-  const targetIds = []
-  const targetSpan = Math.max(targetCount - 1, 1)
-  for (let i = 0; i < targetCount; i++) {
-    const id = Math.round(minId + ((maxId - minId) * i / targetSpan))
-    if (id >= minId && id <= maxId && targetIds[targetIds.length - 1] !== id) {
-      targetIds.push(id)
-    }
-  }
-  if (!targetIds.length || targetIds[0] !== minId) targetIds.unshift(minId)
-  if (targetIds[targetIds.length - 1] !== maxId) targetIds.push(maxId)
-
-  const candidateClauses = [
-    'candidate.id >= targets.target_id',
-    'candidate.id <= ?'
-  ]
-  const sampleParams = [maxId]
-
-  const targetValues = targetIds.map(id => `(${id})`).join(', ')
-  const rows = await all(
-    `
-    WITH targets(target_id) AS (
-      VALUES ${targetValues}
-    ),
-    picked_snapshots AS (
-      SELECT DISTINCT (
-        SELECT candidate.id
-        FROM account_snapshots candidate
-        WHERE ${candidateClauses.join(' AND ')}
-        ORDER BY candidate.id ASC
-        LIMIT 1
-      ) AS picked_id
-      FROM targets
-    )
-    SELECT id, wallet_balance, unrealized_pnl, margin_balance, open_positions, position_notional, risk_ratio, created_at
-    FROM account_snapshots
-    WHERE id IN (
-      SELECT picked_id
-      FROM picked_snapshots
-      WHERE picked_id IS NOT NULL
-    )
-    ORDER BY id DESC
-    LIMIT ?
-    `,
-    sampleParams.concat([maxPoints])
-  )
-  return rows
+  if (!rows.length) return []
+  const sorted = sortTrendRows(rows)
+  const sliced = maxPoints === 1 ? [sorted[sorted.length - 1]] : downsampleRows(sorted, maxPoints)
+  return sliced.reverse()
 }
 
 async function getMonitorEvents(limit = 100) {
@@ -469,5 +492,6 @@ module.exports = {
   getMonitorEvents,
   getRecentSnapshots,
   getSnapshotTrend,
-  collectSystemSnapshot
+  collectSystemSnapshot,
+  addEvent
 }

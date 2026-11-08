@@ -2,7 +2,10 @@ const fs = require('fs')
 const path = require('path')
 const { execute, queryOne } = require('../core/dbClient')
 const { getSettings } = require('./systemSettingsService')
-const { daysAgo, formatDbDate } = require('../utils/timeUtils')
+const { rollupSnapshots } = require('./snapshotRollupService')
+const { daysAgo, formatDbDate, getZonedParts, getTradingTimeZone } = require('../utils/timeUtils')
+const { walCheckpoint, getFreelistStats, vacuumIfNeeded } = require('../core/database')
+const { getRuntimeStateSync, setRuntimeState } = require('./runtimeDataService')
 
 const ARCHIVE_DIR = path.resolve(__dirname, '..', 'data', 'archive', 'legacy-runtime')
 const LEGACY_FILES = [
@@ -65,6 +68,53 @@ async function deleteByRetention(tableName, days, columnName = 'created_at') {
   }
 }
 
+// 聚合桶按 bucket_start 判断保留期（不是 created_at）
+async function deleteRollupByRetention(bucketType, retentionDays) {
+  const days = Number(retentionDays)
+  if (!Number.isFinite(days) || days <= 0) {
+    return { tableName: `account_snapshot_rollups:${bucketType}`, retentionDays: days, deleted: 0, skipped: true }
+  }
+  const cutoff = daysAgo(days)
+  const result = await execute(
+    `
+    DELETE FROM account_snapshot_rollups
+    WHERE bucket_type = ? AND bucket_start < ?
+    `,
+    [bucketType, cutoff]
+  )
+  return {
+    tableName: `account_snapshot_rollups:${bucketType}`,
+    retentionDays: days,
+    cutoff,
+    deleted: Number(result && result.changes || 0)
+  }
+}
+
+// 凌晨 3–5 点、空闲页占比 ≥20%、且距上次 VACUUM 超过 7 天才执行，避免交易时段锁库
+async function runStorageMaintenance() {
+  const stats = await getFreelistStats()
+  const result = { stats }
+  if (!stats) return result
+
+  const parts = getZonedParts(new Date(), getTradingTimeZone())
+  const inWindow = parts.hour >= 3 && parts.hour < 5
+  result.inWindow = inWindow
+  if (!inWindow) return result
+
+  const lastVacuum = String(getRuntimeStateSync('last_vacuum_at', '') || '')
+  const lastVacuumMs = lastVacuum ? new Date(lastVacuum).getTime() : 0
+  const daysSince = lastVacuumMs ? (Date.now() - lastVacuumMs) / (24 * 60 * 60 * 1000) : 999
+  result.daysSinceVacuum = Number(daysSince.toFixed(1))
+  if (daysSince < 7) return result
+
+  const vacuum = await vacuumIfNeeded({ minRatio: 0.2 })
+  result.vacuum = vacuum
+  if (vacuum && vacuum.vacuumed) {
+    await setRuntimeState('last_vacuum_at', new Date().toISOString()).catch(() => {})
+  }
+  return result
+}
+
 async function runDataRetention() {
   const settings = await getSettings()
   if (!settings.data_retention_enabled) {
@@ -77,9 +127,27 @@ async function runDataRetention() {
   }
 
   const summaries = []
+
+  // 关键顺序：先把原始快照滚成小时/日聚合，再执行删除；
+  // 否则 30 天前的原始数据被删掉后，长期趋势就永久缺失了。
+  let rollup = null
+  try {
+    rollup = await rollupSnapshots()
+  } catch (error) {
+    rollup = { error: error && error.message ? error.message : String(error) }
+    global.errorLogger && global.errorLogger('快照聚合失败，已跳过本轮删除快照:', rollup.error)
+  }
+
   summaries.push(await deleteByRetention('system_logs', settings.log_retention_days))
   summaries.push(await deleteByRetention('position_snapshots', settings.snapshot_retention_days))
-  summaries.push(await deleteByRetention('account_snapshots', settings.snapshot_retention_days))
+  if (!rollup || rollup.error) {
+    // 聚合失败时不删除账户快照，保证“先聚合后删除”的约束
+    summaries.push({ tableName: 'account_snapshots', skipped: true, reason: 'rollup_failed' })
+  } else {
+    summaries.push(await deleteByRetention('account_snapshots', settings.snapshot_retention_days))
+  }
+  summaries.push(await deleteRollupByRetention('hour', settings.hourly_rollup_retention_days))
+  // 日桶永久保留（十年以上），不参与删除
   summaries.push(await deleteByRetention('monitor_events', settings.event_retention_days))
   summaries.push(await deleteByRetention('risk_events', settings.event_retention_days))
   summaries.push(await deleteByRetention('operation_audits', settings.audit_retention_days))
@@ -87,9 +155,24 @@ async function runDataRetention() {
   summaries.push(await deleteByRetention('change_requests', settings.audit_retention_days))
   summaries.push(await deleteByRetention('trade_orders', settings.trade_order_retention_days))
 
+  // 删除后做 WAL 检查点；凌晨窗口内、且空闲页占比高时才 VACUUM
+  const maintenance = {}
+  try {
+    maintenance.wal = await walCheckpoint('TRUNCATE')
+  } catch (error) {
+    maintenance.wal = { error: error?.message || String(error) }
+  }
+  try {
+    maintenance.storage = await runStorageMaintenance()
+  } catch (error) {
+    maintenance.storage = { error: error?.message || String(error) }
+  }
+
   const summary = {
     skipped: false,
     ranAt: new Date().toISOString(),
+    rollup,
+    maintenance,
     summaries,
     totalDeleted: summaries.reduce((sum, item) => sum + Number(item.deleted || 0), 0)
   }
