@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/trade-safety.test.js && node test/signature-retry.test.js && node test/transport-batch.test.js && node test/indicator-dayboundary.test.js && node test/production-safety.test.js && node test/ops-schedule.test.js && node test/incremental-kline.test.js && node test/atr-coherence.test.js && node test/snapshot-rollup.test.js && node test/sqlite-transaction.test.js && node test/reconciliation.test.js && node test/position-action.test.js",
+    "test": "node test/trade-safety.test.js && node test/signature-retry.test.js && node test/transport-batch.test.js && node test/indicator-dayboundary.test.js && node test/production-safety.test.js && node test/ops-schedule.test.js && node test/incremental-kline.test.js && node test/atr-coherence.test.js && node test/snapshot-rollup.test.js && node test/sqlite-transaction.test.js && node test/reconciliation.test.js && node test/position-action.test.js && node test/signal-breakout.test.js",
     "test:safety": "node test/trade-safety.test.js",
     "test:sign": "node test/signature-retry.test.js",
     "test:batch": "node test/transport-batch.test.js",

@@ -354,8 +354,8 @@ function resolveSignalDirection(symbolData) {
   const isShort = closePrice < lowestPoint && closePrice <= openPrice
   if (isLong) return 1
   if (isShort) return -1
-  // 理论上不会走到这里（候选集已过滤），保守按原推断逻辑兜底
-  return Number(symbolData && symbolData.highPrice) > highestPoint ? 1 : -1
+  // 候选集已过滤，正常不会走到这里；真走到说明数据异常，返回 0 让调用方跳过，不猜方向
+  return 0
 }
 
 // 信号
@@ -372,7 +372,6 @@ function signal(symbolData, profitableSymbol) {
   let ls = ng(symbolData) // 当前信号是要做多还是做空还是没有信号
   if (ls.LONG || ls.SHORT) {
     let name = ls.LONG ? 'LONG' : 'SHORT'
-    let fname = ls.LONG ? 'SHORT' : 'LONG'
     function klinesData(klines) {
       let HAL = getHighAndLow(klines.slice(0, klines.length - 2), symbolData.symbol) // 高点低点
       return {
@@ -384,21 +383,21 @@ function signal(symbolData, profitableSymbol) {
         transactionsNumber: klines[klines.length - 2].transactionsNumber
       }
     }
+    // 最近 breakthroughCoefficient(20) 根内只要出现过"同向突破"，就不算首次突破。
+    // 原实现遇到反向突破会 break 且 isOne 保持 true，导致"上一波是反向突破"时被误判为首次，信号偏多。
     let maxNum = klines20.length
     let cs = breakthroughCoefficient + 2
-    let isOne = true
+    let hasSameBreakout = false
     for (let i = maxNum - cs - 1; i >= 0; i--) {
       let objn = ng(klinesData(klines20.slice(i, i + cs)))
       if (objn[name]) {
-        isOne = false
-      }
-      if (objn[fname]) {
+        hasSameBreakout = true
         break
       }
     }
     let positionIngItem = profitableSymbol.filter(item => item.symbol === symbolData.symbol)
     let add = positionIngItem[0] && positionIngItem[0].direction == name && Number(positionIngItem[0].unrealizedProfit) > 0// 加仓条件
-    return isOne || !!add
+    return !hasSameBreakout || !!add
   }
   return false
 }
@@ -454,6 +453,10 @@ async function getPreparingOrders(equity, positionIng = [], allExchange, orderNu
       }
     }
     let direction = resolveSignalDirection(data[i])
+    if (!direction) {
+      global.logger.warn(data[i].symbol, '方向无法判定，跳过该标的')
+      continue
+    }
     let position = getPosition(data[i].ATR, data[i].currentPrice, equity, direction, data[i].pricePrecision, positionLeverage,ingSymbols.includes(data[i].symbol)?positionIngData:false)
     if (!position) {
       // ATR 缺失/异常或 2*ATR 超过价格时，止损价会非法，直接放弃该标的
@@ -697,6 +700,7 @@ async function getAverageAmplitude(symbol) {
 }
 
 module.exports = {
+  signal,
   getPreparingOrders,
   getAllExchangeInfo,
   getAllKlines,
