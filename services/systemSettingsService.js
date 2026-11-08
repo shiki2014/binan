@@ -5,10 +5,12 @@ const DEFAULT_SETTINGS = {
   trading_enabled: true,
   risk_control_enabled: true,
   max_risk_ratio: 3,
-  monitor_interval_seconds: 60,
+  monitor_interval_seconds: 300,
   monitor_enabled: true,
   alert_webhook_enabled: false,
   alert_webhook_url: '',
+  alert_email_enabled: false,
+  alert_email_to: '',
   alert_min_level: 'error',
   pnl_flash_threshold: 100,
   runtime_primary_chain: 'db',
@@ -18,6 +20,7 @@ const DEFAULT_SETTINGS = {
   data_retention_enabled: true,
   log_retention_days: 14,
   snapshot_retention_days: 30,
+  hourly_rollup_retention_days: 365,
   event_retention_days: 30,
   audit_retention_days: 180,
   trade_order_retention_days: 180
@@ -47,6 +50,8 @@ function normalizeSettings(settings) {
     monitor_enabled: Boolean(settings.monitor_enabled),
     alert_webhook_enabled: Boolean(settings.alert_webhook_enabled),
     alert_webhook_url: String(settings.alert_webhook_url || ''),
+    alert_email_enabled: Boolean(settings.alert_email_enabled),
+    alert_email_to: String(settings.alert_email_to || '').trim(),
     alert_min_level: alertMinLevel,
     pnl_flash_threshold: Number(settings.pnl_flash_threshold) > 0 ? Number(settings.pnl_flash_threshold) : 100,
     runtime_primary_chain: runtimePrimaryChain,
@@ -56,6 +61,7 @@ function normalizeSettings(settings) {
     data_retention_enabled: Boolean(settings.data_retention_enabled),
     log_retention_days: Number(settings.log_retention_days) >= 1 ? Number(settings.log_retention_days) : 14,
     snapshot_retention_days: Number(settings.snapshot_retention_days) >= 1 ? Number(settings.snapshot_retention_days) : 30,
+    hourly_rollup_retention_days: Number(settings.hourly_rollup_retention_days) >= 7 ? Number(settings.hourly_rollup_retention_days) : 365,
     event_retention_days: Number(settings.event_retention_days) >= 1 ? Number(settings.event_retention_days) : 30,
     audit_retention_days: Number(settings.audit_retention_days) >= 1 ? Number(settings.audit_retention_days) : 180,
     trade_order_retention_days: Number(settings.trade_order_retention_days) >= 1 ? Number(settings.trade_order_retention_days) : 180
@@ -97,6 +103,12 @@ function validateSettingsUpdate(payload = {}) {
   }
   if (Object.prototype.hasOwnProperty.call(payload, 'data_retention_enabled')) {
     output.data_retention_enabled = Boolean(payload.data_retention_enabled)
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'alert_email_enabled')) {
+    output.alert_email_enabled = Boolean(payload.alert_email_enabled)
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'alert_email_to')) {
+    output.alert_email_to = String(payload.alert_email_to || '').trim().slice(0, 500)
   }
   if (Object.prototype.hasOwnProperty.call(payload, 'alert_webhook_url')) {
     const value = String(payload.alert_webhook_url || '').trim()
