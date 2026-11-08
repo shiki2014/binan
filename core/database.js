@@ -5,7 +5,10 @@ const { runMigrations } = require('./migrationRunner')
 
 let db = null
 
-const DB_PATH = path.resolve(__dirname, '..', 'data', 'trade_assistant.db')
+// 允许测试/临时实例通过 DB_PATH 指定独立库，生产环境不设置该变量
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.resolve(__dirname, '..', 'data', 'trade_assistant.db')
 const DB_DIALECT = String(process.env.DB_DIALECT || 'sqlite').trim().toLowerCase()
 
 function run(sql, params = []) {
@@ -41,6 +44,8 @@ function all(sql, params = []) {
 async function ensureSchema() {
   await run('PRAGMA journal_mode = WAL')
   await run('PRAGMA synchronous = NORMAL')
+  // 外部维护脚本与主进程并发写时，等待锁而不是立刻报 SQLITE_BUSY
+  await run('PRAGMA busy_timeout = 5000')
 
   await run(`
     CREATE TABLE IF NOT EXISTS system_settings (
@@ -73,6 +78,31 @@ async function ensureSchema() {
       payload TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
+  `)
+
+  // 保证金趋势的长期聚合表：raw 只保留近 30 天，小时桶保留 1 年，日桶永久保留
+  await run(`
+    CREATE TABLE IF NOT EXISTS account_snapshot_rollups (
+      bucket_type TEXT NOT NULL,
+      bucket_start TEXT NOT NULL,
+      wallet_balance REAL NOT NULL DEFAULT 0,
+      unrealized_pnl REAL NOT NULL DEFAULT 0,
+      margin_balance REAL NOT NULL DEFAULT 0,
+      open_positions INTEGER NOT NULL DEFAULT 0,
+      position_notional REAL NOT NULL DEFAULT 0,
+      risk_ratio REAL NOT NULL DEFAULT 0,
+      margin_balance_min REAL NOT NULL DEFAULT 0,
+      margin_balance_max REAL NOT NULL DEFAULT 0,
+      sample_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (bucket_type, bucket_start)
+    )
+  `)
+
+  await run(`
+    CREATE INDEX IF NOT EXISTS idx_account_snapshot_rollups_start
+    ON account_snapshot_rollups(bucket_start)
   `)
 
   await run(`
@@ -411,10 +441,68 @@ function getDb() {
   return db
 }
 
+// WAL 检查点：把 -wal 文件内容合并回主库并截断，避免 WAL 长期膨胀
+async function walCheckpoint(mode = 'TRUNCATE') {
+  if (DB_DIALECT === 'postgres') return { skipped: true, reason: 'postgres' }
+  try {
+    await run(`PRAGMA wal_checkpoint(${mode})`)
+    return { ok: true, mode }
+  } catch (error) {
+    return { error: error && error.message ? error.message : String(error) }
+  }
+}
+
+async function getFreelistStats() {
+  if (DB_DIALECT === 'postgres') return null
+  try {
+    const pageCountRow = await get('PRAGMA page_count')
+    const freelistRow = await get('PRAGMA freelist_count')
+    const pageSizeRow = await get('PRAGMA page_size')
+    const pageCount = Number(pageCountRow && pageCountRow.page_count || 0)
+    const freelistCount = Number(freelistRow && freelistRow.freelist_count || 0)
+    const pageSize = Number(pageSizeRow && pageSizeRow.page_size || 0)
+    return {
+      pageCount,
+      freelistCount,
+      pageSize,
+      totalBytes: pageCount * pageSize,
+      freeBytes: freelistCount * pageSize,
+      freeRatio: pageCount > 0 ? freelistCount / pageCount : 0
+    }
+  } catch (error) {
+    return null
+  }
+}
+
+// 仅在空闲页占比超过阈值时执行；调用方负责限制时间窗
+async function vacuumIfNeeded({ minRatio = 0.2 } = {}) {
+  if (DB_DIALECT === 'postgres') return { skipped: true, reason: 'postgres' }
+  const stats = await getFreelistStats()
+  if (!stats) return { skipped: true, reason: 'stats_unavailable' }
+  if (stats.freeRatio < minRatio) {
+    return { skipped: true, reason: 'ratio_below_threshold', freeRatio: Number(stats.freeRatio.toFixed(3)) }
+  }
+  const startedAt = Date.now()
+  try {
+    await run('VACUUM')
+    return {
+      vacuumed: true,
+      costMs: Date.now() - startedAt,
+      freeRatioBefore: Number(stats.freeRatio.toFixed(3)),
+      reclaimedBytes: stats.freeBytes
+    }
+  } catch (error) {
+    return { error: error && error.message ? error.message : String(error), costMs: Date.now() - startedAt }
+  }
+}
+
 module.exports = {
   initDatabase,
   getDb,
   run,
   get,
-  all
+  all,
+  walCheckpoint,
+  getFreelistStats,
+  vacuumIfNeeded
 }

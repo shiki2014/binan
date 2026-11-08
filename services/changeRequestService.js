@@ -260,6 +260,14 @@ async function reviewChangeRequest({ id, decision, comment, req }) {
   const { actor, actorIp } = getRequestActor(req)
   const beforeRequest = toResponse(rawRequest)
 
+  // 岗位分离：申请人不能审批自己的变更（避免一个人既提交又放行）
+  // 单操作人环境可通过 ALLOW_SELF_APPROVAL=1 放开，否则无法审批任何变更
+  const requestedBy = String(rawRequest.requested_by || '').trim()
+  const allowSelfApproval = String(process.env.ALLOW_SELF_APPROVAL || '0') === '1'
+  if (!allowSelfApproval && requestedBy && actor && requestedBy === actor) {
+    throw new Error('申请人不能审批自己的变更，请由其他操作人审批（单操作人环境可设置 ALLOW_SELF_APPROVAL=1）')
+  }
+
   if (normalizedDecision === 'reject') {
     const rejectedRow = await updateRequestReview({
       id: requestId,

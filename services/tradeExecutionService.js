@@ -78,7 +78,6 @@ async function executeScheduledOrders() {
     return []
   }
 
-  let count = 0
   const addOrderNumber = orderList.reduce((total, item) => {
     return !item.isOne ? total + 1 : total
   }, 0)
@@ -87,7 +86,6 @@ async function executeScheduledOrders() {
     maxAddOrderNumber = 1
   }
   let addCount = 0
-  const allCount = orderList.length
   global.logger.info('交易参数', {
     minOrderNotional: validMinOrderNotional,
     minOrderNotionalBufferRatio: validMinOrderNotionalBufferRatio,
@@ -204,7 +202,15 @@ async function executeScheduledOrders() {
 
   const generatedArray = generateArray(orderList.length)
 
-  async function setOrder(item, callback, ratio) {
+  // 判断异常是否“确定没有发出订单”，用于决定是否退回预占的额度
+  function isDefiniteNoOrder(error) {
+    if (!error) return true // 返回 null 表示趋势拦截等，明确未下单
+    if (error.code === 'ORDER_INTENT_WRITE_FAILED') return true // 意图未落库，根本没发单
+    if (error.response) return true // 交易所明确拒绝（带响应），订单未成交
+    return false // 网络/超时：执行状态未知，保守保留额度占用
+  }
+
+  async function setOrder(item, ratio) {
     try {
       const quantity = getQuantity(item, ratio)
       const referencePrice = getReferencePrice(item)
@@ -212,34 +218,52 @@ async function executeScheduledOrders() {
       const requiredMinNotional = getRequiredMinNotional(item)
       if (quantity === 0) {
         global.logger.info(item.symbol, '数量为0不再下单')
-      } else if (!Number.isFinite(orderNotional) || orderNotional <= 0) {
+        return false
+      }
+      if (!Number.isFinite(orderNotional) || orderNotional <= 0) {
         global.logger.warn(item.symbol, '名义价值异常，跳过下单', {
           quantity,
           closePrice: item.closePrice,
           currentPrice: item.currentPrice,
           referencePrice
         })
-      } else if (orderNotional < requiredMinNotional) {
+        return false
+      }
+      if (orderNotional < requiredMinNotional) {
         global.logger.warn(item.symbol, `低于最小名义价值缓冲(${requiredMinNotional})，跳过`, {
           orderNotional,
           referencePrice,
           closePrice: item.closePrice,
           currentPrice: item.currentPrice
         })
-      } else if (orderNotional > validSingleOrderNotionalLimit) {
+        return false
+      }
+      if (orderNotional > validSingleOrderNotionalLimit) {
         global.logger.warn(item.symbol, `超过单笔名义价值上限(${validSingleOrderNotionalLimit})，跳过`, { orderNotional })
-      } else if ((submittedTodayNotional + orderNotional) > validDailyOrderNotionalLimit) {
+        return false
+      }
+      if ((submittedTodayNotional + orderNotional) > validDailyOrderNotionalLimit) {
         global.logger.warn(item.symbol, `超过当日名义价值上限(${validDailyOrderNotionalLimit})，跳过`, {
           submittedTodayNotional,
           orderNotional
         })
-      } else if ((projectedPositionNotional + orderNotional) > validMaxPositionNotionalLimit) {
+        return false
+      }
+      if ((projectedPositionNotional + orderNotional) > validMaxPositionNotionalLimit) {
         global.logger.warn(item.symbol, `超过最大持仓名义价值上限(${validMaxPositionNotionalLimit})，跳过`, {
           projectedPositionNotional,
           orderNotional
         })
-      } else {
-        const orderResult = await contractOrder({
+        return false
+      }
+
+      // 先预占额度再发单：即使后续并发/异常，也不会因为读到同一份旧快照而突破上限
+      submittedTodayNotional += orderNotional
+      projectedPositionNotional += orderNotional
+
+      let orderResult = null
+      try {
+        orderResult = await contractOrder({
           symbol: item.symbol,
           positionSide: item.direction > 0 ? 'LONG' : 'SHORT',
           quantity,
@@ -247,40 +271,52 @@ async function executeScheduledOrders() {
           stopPrice: item.stopPrice,
           leverage: item.leverage
         })
-        if (orderResult && !orderResult.data?.duplicated) {
-          submittedTodayNotional += orderNotional
-          projectedPositionNotional += orderNotional
+      } catch (error) {
+        if (isDefiniteNoOrder(error)) {
+          submittedTodayNotional -= orderNotional
+          projectedPositionNotional -= orderNotional
+        } else {
+          global.logger.warn(item.symbol, '下单异常且执行状态未知，已保留额度占用', {
+            orderNotional,
+            reason: error?.message || String(error)
+          })
         }
+        throw error
       }
+
+      const duplicated = Boolean(orderResult && orderResult.data && orderResult.data.duplicated)
+      if (!orderResult || duplicated) {
+        // 明确未下单（趋势拦截/交易所拒单）或命中本地幂等，退回预占
+        submittedTodayNotional -= orderNotional
+        projectedPositionNotional -= orderNotional
+      }
+      return Boolean(orderResult) && !duplicated
     } catch (error) {
       global.errorLogger(item.symbol, '下单执行异常', error?.message || error)
-    } finally {
-      count++
-      if (count === allCount) {
-        callback()
-      }
+      return false
     }
   }
 
-  function runOrders() {
-    return new Promise(resolve => {
-      for (let i in orderList) {
-        if (!orderList[i].isOne) {
-          addCount++
-          if (addCount > maxAddOrderNumber) {
-            global.logger.info(orderList[i].symbol, '不再加仓')
-            count++
-            if (count === allCount) resolve()
-            continue
-          }
-        }
-        setOrder(orderList[i], resolve, generatedArray[i])
+  // 串行下单：并发提交会让日额度/持仓上限基于同一份快照判断，从而被突破
+  let placedCount = 0
+  for (let i = 0; i < orderList.length; i++) {
+    const item = orderList[i]
+    if (!item.isOne) {
+      addCount++
+      if (addCount > maxAddOrderNumber) {
+        global.logger.info(item.symbol, '不再加仓')
+        continue
       }
-    })
+    }
+    const placed = await setOrder(item, generatedArray[i])
+    if (placed) placedCount++
   }
-
-  await runOrders()
-  global.logger.info('下单完毕')
+  global.logger.info('下单完毕', {
+    planned: orderList.length,
+    placed: placedCount,
+    submittedTodayNotional,
+    projectedPositionNotional
+  })
   return orderList
 }
 

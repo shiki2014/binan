@@ -69,6 +69,33 @@ function createScopedAdapter(client = null) {
   }
 }
 
+// SQLite 全进程共用一个连接：并发 BEGIN 会直接报
+// "cannot start a transaction within a transaction"（启动时维护任务与初始化交易对会撞上）。
+// 这里把所有 SQLite 事务串行化；本项目的 withTransaction 不会嵌套调用。
+let sqliteTransactionChain = Promise.resolve()
+
+async function withSqliteTransaction(work) {
+  const runExclusive = async () => {
+    await sqliteDatabase.run('BEGIN IMMEDIATE TRANSACTION')
+    try {
+      const result = await work(createScopedAdapter())
+      await sqliteDatabase.run('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        await sqliteDatabase.run('ROLLBACK')
+      } catch (rollbackError) {
+        global.errorLogger && global.errorLogger('回滚事务失败:', rollbackError?.message || rollbackError)
+      }
+      throw error
+    }
+  }
+  const next = sqliteTransactionChain.then(runExclusive, runExclusive)
+  // 队列本身不能因为某个事务失败而中断
+  sqliteTransactionChain = next.then(() => undefined, () => undefined)
+  return next
+}
+
 async function withTransaction(work) {
   if (typeof work !== 'function') {
     throw new Error('withTransaction 需要传入函数')
@@ -93,15 +120,7 @@ async function withTransaction(work) {
     }
   }
 
-  await sqliteDatabase.run('BEGIN IMMEDIATE TRANSACTION')
-  try {
-    const result = await work(createScopedAdapter())
-    await sqliteDatabase.run('COMMIT')
-    return result
-  } catch (error) {
-    await sqliteDatabase.run('ROLLBACK')
-    throw error
-  }
+  return withSqliteTransaction(work)
 }
 
 module.exports = {
