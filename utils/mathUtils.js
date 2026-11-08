@@ -220,23 +220,40 @@ function calculateTR(current, previous) {
  * @param {number} period - ATR周期，默认14
  * @returns {number} ATR值
  */
+function roundTo(value, digits) {
+  const factor = Math.pow(10, digits);
+  return Math.round(value * factor) / factor;
+}
+
 function calculateATR(klineData, period = 14) {
-  if (klineData.length < period + 1) return null;
-  
+  // 标准 Wilder ATR：
+  //   ATR[period-1] = 前 period 根 TR 的算术平均
+  //   ATR[i]        = (TR[i] + (period-1) * ATR[i-1]) / period
+  // 与策略侧 getATR 的"一步递推"使用完全相同的定义，
+  // 保证「库里存的 ATR（截到昨收）+ 今收那根的 TR」= 直接重算的 ATR。
+  // 注意：入参必须是"已收盘"的 K 线，不能包含进行中的那根。
+  if (!Array.isArray(klineData) || klineData.length < period + 1) return null;
+
   const trArray = [];
-  
-  // 计算每根K线的真实波动幅度
   for (let i = 0; i < klineData.length; i++) {
     if (i === 0) {
       trArray.push(klineData[i].high - klineData[i].low);
     } else {
-      const tr = calculateTR(klineData[i], klineData[i - 1]);
-      trArray.push(tr);
+      trArray.push(calculateTR(klineData[i], klineData[i - 1]));
     }
   }
-  
-  // 使用RMA计算ATR
-  return RMA(trArray, period);
+
+  let sum = 0;
+  for (let i = 0; i < period; i++) {
+    sum += trArray[i];
+  }
+  let atr = sum / period;
+  for (let i = period; i < trArray.length; i++) {
+    // 保留 10 位小数：低价币（如 0.0018）的 ATR 只有 1e-7 量级，
+    // 用 6 位会被抹成 0，进而导致仓位公式除零
+    atr = roundTo((trArray[i] + (period - 1) * atr) / period, 10);
+  }
+  return roundTo(atr, 10);
 }
 
 /**

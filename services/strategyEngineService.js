@@ -1,6 +1,8 @@
 // 策略引擎服务
 const { getKlines } = require('./binanceContractService')
 const { getATRCompute } = require('../utils/mathUtils')
+const { mapWithConcurrency } = require('../utils/concurrencyUtils')
+const klineSnapshot = require('./klineSnapshotService')
 const {
   LIST_TYPES,
   getExchangeSymbolsSync,
@@ -146,63 +148,214 @@ function getHighAndLow(klines, symbol) {
 }
 
 // 获取震荡和趋势平均值
-// 获取所有合约的K线数据并处理
-function getAllKlines() {
-  return new Promise(async function (resolve, reject) {
-    global.logger.info('getAllKlines', '开始获取所有K线数据并处理')
-    let data = []
-    let allExchangeInfo = await getAllExchangeInfo()
-    if (!allExchangeInfo) {
-      reject()
+// 单次批量抓取 K 线的并发度：线上 2 核 / 1GB，默认不宜过高
+const DEFAULT_KLINE_FETCH_CONCURRENCY = 6
+// 全市场 K 线抓取的时间预算：超时则放弃本轮，避免长时间占用机器
+const DEFAULT_KLINE_FETCH_DEADLINE_SECONDS = 180
+function getKlineFetchConcurrency() {
+  const configured = Number(process.env.KLINE_FETCH_CONCURRENCY)
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.min(Math.floor(configured), 32)
+  }
+  return DEFAULT_KLINE_FETCH_CONCURRENCY
+}
+
+function getKlineFetchDeadlineMs() {
+  const configured = Number(process.env.KLINE_FETCH_DEADLINE_SECONDS)
+  const seconds = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_KLINE_FETCH_DEADLINE_SECONDS
+  return Math.max(seconds, 30) * 1000
+}
+
+function getMinOrderInfo(filters = []) {
+  // 获取最小下单信息
+  let minQty = 0
+  let maxQty = 0
+  let notional = 0
+  let stepSize = 0
+  for (let i in filters) {
+    if (filters[i].filterType == 'MARKET_LOT_SIZE' || filters[i].filterType == 'LOT_SIZE') {
+      // 市价订单数量限制
+      minQty = filters[i].minQty
+      maxQty = filters[i].maxQty
+      stepSize = filters[i].stepSize // 进步值
     }
-    let count = 0
-    let blackList = getSymbolListSync(LIST_TYPES.BLACK)
-    let whiteList = getSymbolListSync(LIST_TYPES.WHITE)
-    let atrMap = getIndicatorMapSync('atr')
-    let symbols = allExchangeInfo.filter((item) => {
-      return !blackList.includes(item.symbol) || whiteList.includes(item.symbol)
-    })
-    function getMinOrderInfo(filters) {
-      // 获取最小下单信息
-      let minQty = 0
-      let maxQty = 0
-      let notional = 0
-      let stepSize = 0
-      for (let i in filters) {
-        if (filters[i].filterType == 'MARKET_LOT_SIZE' || filters[i].filterType == 'LOT_SIZE') {
-          // 市价订单数量限制
-          minQty = filters[i].minQty
-          maxQty = filters[i].maxQty
-          stepSize = filters[i].stepSize // 进步值
+    if (filters[i].filterType == 'MIN_NOTIONAL' || filters[i].filterType == 'NOTIONAL') {
+      // 最小名义价值
+      notional = filters[i].notional || filters[i].minNotional || 0
+    }
+  }
+  return { minQty, notional, maxQty, stepSize }
+}
+
+// ==================== 日线滚动校验 ====================
+// 币安 U 本位日线在 00:00 UTC（北京时间 08:00）收盘。
+// 08:00 任务只留了 10 秒缓冲；若交易所滚动稍慢，拿到的最新"已收盘"K 线会变成前一天的，
+// 直接用会导致按过期信号下单。这里用 1 次轻量探测确认已经滚动，再拉全市场数据。
+const ROLLOVER_PROBE_SYMBOL = process.env.DAILY_ROLLOVER_PROBE_SYMBOL || 'BTCUSDT'
+// 最新已收盘日线的年龄上限：滚动后会接近 0，未滚动时约 24 小时
+const ROLLOVER_MAX_AGE_MS = Number(process.env.DAILY_ROLLOVER_MAX_AGE_SECONDS || 7200) * 1000
+const ROLLOVER_WAIT_ATTEMPTS = Math.max(1, Number(process.env.DAILY_ROLLOVER_WAIT_ATTEMPTS || 6))
+const ROLLOVER_WAIT_INTERVAL_MS = Math.max(1000, Number(process.env.DAILY_ROLLOVER_WAIT_INTERVAL_SECONDS || 5) * 1000)
+
+function getLastClosedCloseTime(rows) {
+  if (!Array.isArray(rows) || !rows.length) return NaN
+  const now = Date.now()
+  const closeTimes = rows
+    .slice(-3)
+    .map(row => Number(row && row[6]))
+    .filter(time => Number.isFinite(time) && time <= now)
+  return closeTimes.length ? Math.max(...closeTimes) : NaN
+}
+
+async function waitForDailyRollover() {
+  const startedAt = Date.now()
+  for (let attempt = 1; attempt <= ROLLOVER_WAIT_ATTEMPTS; attempt++) {
+    try {
+      const res = await getKlines(ROLLOVER_PROBE_SYMBOL, 2)
+      const closeTime = getLastClosedCloseTime(res && res.data)
+      const ageMs = Date.now() - closeTime
+      if (Number.isFinite(closeTime) && ageMs <= ROLLOVER_MAX_AGE_MS) {
+        const waitedMs = Date.now() - startedAt
+        if (attempt > 1 || waitedMs > 1000) {
+          global.logger.info('日线滚动确认完成', { probe: ROLLOVER_PROBE_SYMBOL, attempts: attempt, waitedMs })
         }
-        if (filters[i].filterType == 'MIN_NOTIONAL' || filters[i].filterType == 'NOTIONAL') {
-          // 最小名义价值
-          notional = filters[i].notional || filters[i].minNotional || 0
-        }
+        return { ready: true, closeTime, ageMs, attempts: attempt, waitedMs }
       }
-      return { minQty, notional , maxQty, stepSize}
-    }
-    let allCount = symbols.length
-    async function getData(symbol, quantityPrecision, pricePrecision, filters) {
-      let res = await getKlines(symbol, 42).catch((err) => {
-        reject(err)
+      global.logger.warn('日线尚未滚动，等待后重试', {
+        probe: ROLLOVER_PROBE_SYMBOL,
+        attempt,
+        ageMs: Number.isFinite(ageMs) ? ageMs : null
       })
-      count++
-      // 同时初始化
-      if (!!res && !!res.data && res.data.length >= 22) {
-        data.push(klinesInit(symbol, res.data, quantityPrecision, pricePrecision, getMinOrderInfo(filters), whiteList.includes(symbol), atrMap))
-      }
-      if (count === allCount) {
-        global.logger.info('所有K线数据获取完毕')
-        resolve(data)
-      }
+    } catch (error) {
+      global.logger.warn('日线滚动探测失败，稍后重试', {
+        probe: ROLLOVER_PROBE_SYMBOL,
+        attempt,
+        reason: error?.message || String(error)
+      })
     }
-    for (let i in symbols) {
-      if (!blackList.includes(symbols[i].symbol) || whiteList.includes(symbols[i].symbol)) {
-        getData(symbols[i].symbol, symbols[i].quantityPrecision, symbols[i].pricePrecision, symbols[i].filters)
-      }
+    if (attempt < ROLLOVER_WAIT_ATTEMPTS) {
+      await new Promise(resolve => setTimeout(resolve, ROLLOVER_WAIT_INTERVAL_MS))
     }
+  }
+
+  const error = new Error('日线尚未收盘，放弃本轮下单以避免使用过期信号')
+  error.code = 'MARKET_DATA_NOT_ROLLED'
+  throw error
+}
+
+// 获取所有合约的K线数据并处理
+// 固定并发度抓取：既避免瞬间打满权重限制，也不会因个别交易对失败而中断整轮
+async function getAllKlines() {
+  global.logger.info('getAllKlines', '开始获取所有K线数据并处理')
+  const allExchangeInfo = await getAllExchangeInfo()
+  if (!Array.isArray(allExchangeInfo) || !allExchangeInfo.length) {
+    throw new Error('交易对列表为空，无法获取K线数据')
+  }
+
+  const blackList = getSymbolListSync(LIST_TYPES.BLACK)
+  const whiteList = getSymbolListSync(LIST_TYPES.WHITE)
+  const atrMap = getIndicatorMapSync('atr')
+  const symbols = allExchangeInfo.filter((item) => {
+    // 二次兜底：即使缓存里混入交割合约（*_QUARTER），也不参与选股与下单；
+    // PERPETUAL 与 TRADIFI_PERPETUAL 都要保留
+    if (/QUARTER/i.test(String(item.contractType || ''))) return false
+    return !blackList.includes(item.symbol) || whiteList.includes(item.symbol)
   })
+  const concurrency = getKlineFetchConcurrency()
+  const deadline = Date.now() + getKlineFetchDeadlineMs()
+  const failedSymbols = []
+
+  let incrementalCount = 0
+  let fallbackCount = 0
+  const useIncremental = klineSnapshot.isIncrementalEnabled()
+
+  const results = await mapWithConcurrency(symbols, concurrency, async (item) => {
+    try {
+      // 有快照时只拉 2 根（昨收 + 今开）与快照拼接，等价于一次拉 42 根；
+      // 没有快照或拼接校验失败时回退到全量抓取（不产生半截数据）
+      const hasSnapshot = useIncremental && Boolean(klineSnapshot.getSnapshot(item.symbol))
+      let rows = null
+      if (hasSnapshot) {
+        const res = await getKlines(item.symbol, 2)
+        rows = klineSnapshot.mergeIncrementalRows(item.symbol, res && res.data)
+        if (rows) {
+          incrementalCount += 1
+        }
+      }
+      if (!rows) {
+        if (hasSnapshot) fallbackCount += 1
+        const res = await getKlines(item.symbol, 42)
+        rows = res && res.data
+      }
+      // 同时初始化
+      if (!rows || rows.length < 22) {
+        failedSymbols.push(item.symbol)
+        return null
+      }
+      return klinesInit(
+        item.symbol,
+        rows,
+        item.quantityPrecision,
+        item.pricePrecision,
+        getMinOrderInfo(item.filters),
+        whiteList.includes(item.symbol),
+        atrMap
+      )
+    } catch (error) {
+      // 单个交易对失败只跳过该交易对，不影响整轮下单
+      failedSymbols.push(item.symbol)
+      global.errorLogger('获取K线失败，跳过该交易对:', item.symbol, error?.response?.data || error?.message || error)
+      return null
+    }
+  }, { shouldStop: () => Date.now() > deadline })
+
+  const data = results.filter(Boolean)
+  const dropped = symbols.length - data.length - failedSymbols.length
+  if (dropped > 0) {
+    global.logger.warn('K线抓取超出时间预算，部分交易对未处理', {
+      total: symbols.length,
+      fetched: data.length,
+      failed: failedSymbols.length,
+      dropped,
+      deadlineSeconds: Math.round(getKlineFetchDeadlineMs() / 1000)
+    })
+  }
+  if (data.length === 0) {
+    const error = new Error('全市场K线获取失败或超时，放弃本轮下单')
+    error.code = 'MARKET_DATA_UNAVAILABLE'
+    throw error
+  }
+  if (failedSymbols.length) {
+    global.logger.warn('部分交易对K线获取失败，已跳过', {
+      failed: failedSymbols.length,
+      total: symbols.length,
+      sample: failedSymbols.slice(0, 10)
+    })
+  }
+  global.logger.info('所有K线数据获取完毕', {
+    total: symbols.length,
+    valid: data.length,
+    concurrency,
+    incremental: incrementalCount,
+    fallback: fallbackCount
+  })
+  return data
+}
+
+// 方向必须由信号本身决定：候选集已经过 signal() 过滤，非多即空。
+// 旧实现用 highPrice > highestPoint 推断，会在"高开暴跌"这类 K 线上与信号相反，
+// 导致按错误方向下单、且趋势过滤检查的也是错误方向。
+function resolveSignalDirection(symbolData) {
+  const closePrice = Number(symbolData && symbolData.closePrice)
+  const openPrice = Number(symbolData && symbolData.openPrice)
+  const highestPoint = Number(symbolData && symbolData.highestPoint)
+  const lowestPoint = Number(symbolData && symbolData.lowestPoint)
+  const isLong = closePrice > highestPoint && closePrice >= openPrice
+  const isShort = closePrice < lowestPoint && closePrice <= openPrice
+  if (isLong) return 1
+  if (isShort) return -1
+  // 理论上不会走到这里（候选集已过滤），保守按原推断逻辑兜底
+  return Number(symbolData && symbolData.highPrice) > highestPoint ? 1 : -1
 }
 
 // 信号
@@ -252,6 +405,8 @@ function signal(symbolData, profitableSymbol) {
 
 // 完全数据初始化函数 获取准备下单的数据
 async function getPreparingOrders(equity, positionIng = [], allExchange, orderNumber) {
+  // 先确认日线已滚动（1 次轻量探测），再拉全市场数据
+  await waitForDailyRollover()
   let primitiveData = await getAllKlines()
   let preparingOrders = [] // 准备下单的数据
   let profitableSymbol = positionIng.map(item => {
@@ -298,8 +453,16 @@ async function getPreparingOrders(equity, positionIng = [], allExchange, orderNu
         positionLeverage = positionIng[j].leverage
       }
     }
-    let direction = data[i].highPrice > data[i].highestPoint ? 1 : -1
+    let direction = resolveSignalDirection(data[i])
     let position = getPosition(data[i].ATR, data[i].currentPrice, equity, direction, data[i].pricePrecision, positionLeverage,ingSymbols.includes(data[i].symbol)?positionIngData:false)
+    if (!position) {
+      // ATR 缺失/异常或 2*ATR 超过价格时，止损价会非法，直接放弃该标的
+      global.logger.warn(data[i].symbol, 'ATR 相对价格异常，止损价非法，跳过该标的', {
+        ATR: data[i].ATR,
+        currentPrice: data[i].currentPrice
+      })
+      continue
+    }
     global.logger.info('格式化stopPrice', data[i].symbol, position.stopPrice, formatPriceByTickSize(position.stopPrice, getTickSize(data[i].symbol)))
     preparingOrders.push({
       ...position,
@@ -327,17 +490,23 @@ async function getPreparingOrders(equity, positionIng = [], allExchange, orderNu
 
 // 根据已经测量的ATR计算精确ATR
 function getATR(data, cycle, symbol, atrMap) {
-  function round6(x) {
-    return Math.round(x * 1000000) / 1000000
+  // 与 mathUtils.calculateATR 保持同一精度（10 位），低价币的 ATR 才不会被抹成 0
+  function roundTo(x, digits) {
+    const factor = Math.pow(10, digits)
+    return Math.round(x * factor) / factor
   }
+  if (!Array.isArray(data) || data.length < 2) return null
   const realCycle = Number.isFinite(Number(cycle)) ? Number(cycle) : 14
   const realSymbol = typeof symbol === 'string' ? symbol : String(cycle || '')
   let historyATR = atrMap || getIndicatorMapSync('atr')
+  const previousATR = Number(historyATR[realSymbol])
+  // 没有历史 ATR（新上市/指标缺失）时不再用 0 兜底：
+  // 0 会让 ATR 退化成"日振幅/14"，止损距离只有应有值的 1/14，杠杆被放大十几倍。
+  if (!Number.isFinite(previousATR) || previousATR <= 0) return null
   let kline = data[data.length - 1]
   let kline_1 = data[data.length - 2]
-  let atr = historyATR[realSymbol] || 0
   let tr = Math.max(kline.high - kline.low, Math.abs(kline.high - kline_1.close), Math.abs(kline.low - kline_1.close))
-  return round6((tr + (realCycle - 1) * atr) / realCycle)
+  return roundTo((tr + (realCycle - 1) * previousATR) / realCycle, 10)
 }
 
 // 根据k线计算波动率
@@ -427,11 +596,20 @@ function getPosition(atr, price, equity, direction, pricePrecision, leverageIng,
   // 如果2的ATR大于了整体账户权益的2% 则降低账户权益由10%下降到直到条件满足
   // 在规则内选择最大的杠杆
   // pricePrecision 价格小数点位数(仅作为系统精度使用，注意同tickSize 区分)
+  const atrNumber = Number(atr)
+  const priceNumber = Number(price)
+  const equityNumber = Number(equity)
+  if (!Number.isFinite(atrNumber) || atrNumber <= 0) return null
+  if (!Number.isFinite(priceNumber) || priceNumber <= 0) return null
+  if (!Number.isFinite(equityNumber) || equityNumber <= 0) return null
+  // 2*ATR 超过价格时，做多止损会落到 <=0（生产环境 -1102 的根因），直接放弃该标的
+  if (2 * atrNumber >= priceNumber) return null
+
   let quotaRatio = 0.1 // 额度比例
   let stopMargin = 0.02 // 止损小于总体账户权益的2%
   let leverage = 1 // 杠杆
-  let ATR14 = 2 * atr // 使用ATR周期为14计算ATR
-  let stopPrice = (direction > 0 ? (price - ATR14) : (price + ATR14)).toFixed(pricePrecision) // 止损价格
+  let ATR14 = 2 * atrNumber // 使用ATR周期为14计算ATR
+  let stopPrice = (direction > 0 ? (priceNumber - ATR14) : (priceNumber + ATR14)).toFixed(pricePrecision) // 止损价格
   if (positionIngData) {
     if(direction > 0){
       stopPrice = stopPrice > positionIngData.entryPrice ? stopPrice : positionIngData.entryPrice
@@ -441,19 +619,20 @@ function getPosition(atr, price, equity, direction, pricePrecision, leverageIng,
       // 做空加仓止损不能大于当前仓位权益
     }
   }
-  let decline = ATR14 / price // 跌幅
+  if (!(Number(stopPrice) > 0)) return null
+  let decline = ATR14 / priceNumber // 跌幅
   // 计算部分
   if (decline > 0.2) {
     // 如果跌幅大于20%
-    let position = leverageIng > leverage ? ((leverage / leverageIng) * ((equity * stopMargin) / decline)) : (equity * stopMargin) / decline
+    let position = leverageIng > leverage ? ((leverage / leverageIng) * ((equityNumber * stopMargin) / decline)) : (equityNumber * stopMargin) / decline
     return {
       leverage: leverageIng > 1 ? leverageIng : 1, // 杠杆
       position, // 仓位
       stopPrice // 止损价格
     }
   } else {
-    leverage = Math.floor((equity * stopMargin) / (quotaRatio * equity * decline))
-    let position = leverageIng > leverage ? ((leverage / leverageIng) * (equity * quotaRatio * leverage)) : equity * quotaRatio * leverage
+    leverage = Math.floor((equityNumber * stopMargin) / (quotaRatio * equityNumber * decline))
+    let position = leverageIng > leverage ? ((leverage / leverageIng) * (equityNumber * quotaRatio * leverage)) : equityNumber * quotaRatio * leverage
     return {
       leverage: leverageIng > leverage ? leverageIng : leverage, // 杠杆
       position, // 仓位
@@ -468,15 +647,28 @@ async function getAllExchangeInfo() {
 }
 
 // 获取单个交易对计算指标
-async function getOneIndex(symbol) {
+// options.includeRaw=true 时额外返回原始 K 线，供 07:00 构建内存快照复用（不额外发请求）
+// 指标必须只基于"已收盘"的 K 线：08:00 策略侧会用 (今收TR + 13×昨收ATR)/14 递推，
+// 若这里把进行中的那根也算进去，同一根会被计入两次。
+async function getOneIndex(symbol, options = {}) {
   let res = await getKlines(symbol, 120)
   if (!res || !res.data || res.data.length < 19) return 0
-  let klines = klinesInit(symbol, res.data).klinesAdd20
+  const now = Date.now()
+  const closedRows = res.data.filter(row => {
+    const closeTime = Number(row && row[6])
+    return Number.isFinite(closeTime) && closeTime <= now
+  })
+  if (closedRows.length < 19) return 0
+  let klines = klinesInit(symbol, closedRows).klinesAdd20
   let ATR = getATRCompute(klines, 14) // ATR
   let vol = getVolCompute(klines) // 波动率
   let averageAmplitude = averageAmplitudeCompute(klines) // 振幅
   let trendOscillation = trendOscillationCompute(klines) // 金死叉次数
-  return { ATR, averageAmplitude, vol, trendOscillation }
+  const result = { ATR, averageAmplitude, vol, trendOscillation }
+  if (options.includeRaw) {
+    result.rawRows = res.data
+  }
+  return result
 }
 
 // 获取单个交易对的ATR
@@ -507,6 +699,7 @@ async function getAverageAmplitude(symbol) {
 module.exports = {
   getPreparingOrders,
   getAllExchangeInfo,
+  getAllKlines,
   getHighAndLow,
   klinesInit,
   getOneIndex,
@@ -514,4 +707,8 @@ module.exports = {
   getATR,
   getAverageAmplitude,
   getOneATR,
+  getPosition,
+  resolveSignalDirection,
+  waitForDailyRollover,
+  getLastClosedCloseTime,
 }

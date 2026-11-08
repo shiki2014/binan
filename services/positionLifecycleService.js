@@ -82,11 +82,19 @@ async function setTakeProfit() {
       takeProfitList.push(data)
       const stopPrice = data.positionSide === 'SHORT' ? data.highestPoint : data.lowestPoint
       const formattedStopPrice = formatPriceByTickSize(stopPrice, getTickSize(data.symbol))
-      await setStopPrice(data.symbol, data.positionSide, formattedStopPrice)
-      if (data.positionSide === 'SHORT') {
+      const stopResult = await setStopPrice(data.symbol, data.positionSide, formattedStopPrice)
+      if (stopResult && stopResult.skipped) {
+        // 价格非法/已无持仓等良性跳过，不算失败
+        global.logger.info(`${data.symbol} 本次未设置止盈/移动止损`, { reason: stopResult.reason })
+      } else if (!stopResult || !stopResult.ok) {
+        global.errorLogger(`${data.symbol} 止盈/移动止损设置未成功`, {
+          positionSide: data.positionSide,
+          stopPrice: formattedStopPrice,
+          detail: stopResult || null
+        })
+      } else if (data.positionSide === 'SHORT') {
         global.logger.info(data.highestPoint < Number(data.entryPrice) ? `${data.symbol}设置止盈成功` : `${data.symbol}设置止损移动成功`)
-      }
-      if (data.positionSide === 'LONG') {
+      } else if (data.positionSide === 'LONG') {
         global.logger.info(data.lowestPoint > Number(data.entryPrice) ? `${data.symbol}设置止盈成功` : `${data.symbol}设置止损移动成功`)
       }
     }

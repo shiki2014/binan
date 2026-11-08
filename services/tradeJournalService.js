@@ -69,12 +69,36 @@ function buildOrderIdempotencyKey({
   return `${bucketStart}_${hash.slice(0, 40)}`
 }
 
+const IDEMPOTENCY_INDEX_NAME = 'uq_trade_orders_idempotency_key_active'
+
+// 由幂等键派生交易所侧 clientOrderId（确定性、可复算、符合币安长度/字符约束）
+// 币安要求 ^[\.A-Z\:/a-z0-9_-]{1,36}$；同一幂等窗口内重复提交会得到相同 id，
+// 交易所会以 -2022（Client order id is duplicated）拒绝，从而阻止重复成交。
+function buildClientOrderId(idempotencyKey) {
+  const raw = String(idempotencyKey || '').trim()
+  const separatorIndex = raw.indexOf('_')
+  const bucketPart = separatorIndex > 0 ? raw.slice(0, separatorIndex) : ''
+  const hashPart = separatorIndex > 0 ? raw.slice(separatorIndex + 1) : ''
+  const bucket = Number(bucketPart)
+  const bucketText = Number.isFinite(bucket) && bucket > 0 ? bucket.toString(36) : '0'
+  const hash = /^[0-9a-f]+$/i.test(hashPart)
+    ? hashPart.toLowerCase()
+    : crypto.createHash('sha256').update(raw || String(Date.now())).digest('hex')
+  const clientOrderId = `ta${bucketText}_${hash.slice(0, 20)}`
+  return clientOrderId.slice(0, 36)
+}
+
 function isIdempotencyConstraintError(error) {
   if (!error) return false
   const code = String(error.code || '')
+  const constraint = String(error.constraint || '')
   const message = String(error.message || '')
-  if (!code.includes('SQLITE_CONSTRAINT')) return false
-  return message.includes('uq_trade_orders_idempotency_key_active') || message.includes('trade_orders.idempotency_key')
+  const hitConstraint = constraint === IDEMPOTENCY_INDEX_NAME
+    || message.includes(IDEMPOTENCY_INDEX_NAME)
+    || message.includes('trade_orders.idempotency_key')
+  if (!hitConstraint) return false
+  // PostgreSQL: 23505 unique_violation；SQLite: SQLITE_CONSTRAINT
+  return code === '23505' || code.includes('SQLITE_CONSTRAINT')
 }
 
 async function createOrderIntent({
@@ -291,6 +315,7 @@ async function mirrorMonitorEventToRiskEvent(monitorEventId, {
 
 module.exports = {
   buildOrderIdempotencyKey,
+  buildClientOrderId,
   createOrderIntent,
   completeOrderIntent,
   getTodaySubmittedNotional,

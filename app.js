@@ -8,6 +8,7 @@ const { startReconciliationMonitor } = require('./services/reconciliationService
 const { startDataRetentionMonitor } = require('./services/dataRetentionService')
 const { writeSystemLogFromArgs } = require('./services/systemLogService')
 const { isIpAllowed, createApiRateLimitMiddleware } = require('./services/securityService')
+const { syncServerTime } = require('./axiosInstance/axiosInstance')
 const app = express()
 const port = Number(process.env.PORT) || (process.env.NODE_ENV === 'development' ? APP_CONFIG.PORT.DEVELOPMENT : APP_CONFIG.PORT.PRODUCTION)
 const timing = require('./controllers/timingController')
@@ -129,6 +130,11 @@ app.use((err, req, res, next) => {
 })
 
 async function bootstrap() {
+  // 请求级时间补偿：避免主机时钟漂移导致 -1021（时间戳超出 recvWindow）
+  await syncServerTime().catch(error => {
+    global.errorLogger('同步服务器时间失败，将使用本机时间:', error?.message || error)
+  })
+
   try {
     await initDatabase()
     startSystemMonitor().catch(error => {

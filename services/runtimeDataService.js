@@ -285,10 +285,32 @@ async function replaceExchangeSymbols(items = []) {
   return cache.initialized ? getExchangeSymbolsSync() : list.slice()
 }
 
+// 指标数值归一：空值/空串一律视为“无数据”，不能落成 0（0 会污染 ATR/波动率）
+function toIndicatorNumber(value) {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
+// 指标字段名兼容：strategyEngine.getOneIndex 返回 { ATR, vol, ... }，
+// 而指标表列名是 atr / volatility。这里两种写法都接受，避免指标被静默写成 NULL。
+function pickIndicatorValue(payload, primaryKey, aliasKey) {
+  if (payload[primaryKey] !== undefined && payload[primaryKey] !== null) {
+    return payload[primaryKey]
+  }
+  return aliasKey ? payload[aliasKey] : undefined
+}
+
 async function upsertSymbolIndicators(indicators = {}) {
   const entries = Object.entries(indicators || {})
+  let missingAtr = 0
+  let missingVolatility = 0
   for (const [symbol, item] of entries) {
     const payload = item && typeof item === 'object' ? item : {}
+    const atr = toIndicatorNumber(pickIndicatorValue(payload, 'atr', 'ATR'))
+    const volatility = toIndicatorNumber(pickIndicatorValue(payload, 'volatility', 'vol'))
+    if (atr === null) missingAtr += 1
+    if (volatility === null) missingVolatility += 1
     await execute(
       `
       INSERT INTO symbol_indicators(
@@ -310,13 +332,21 @@ async function upsertSymbolIndicators(indicators = {}) {
       `,
       [
         symbol,
-        Number.isFinite(Number(payload.atr)) ? Number(payload.atr) : null,
-        Number.isFinite(Number(payload.volatility)) ? Number(payload.volatility) : null,
-        Number.isFinite(Number(payload.trendOscillation)) ? Number(payload.trendOscillation) : null,
-        Number.isFinite(Number(payload.averageAmplitude)) ? Number(payload.averageAmplitude) : null,
+        atr,
+        volatility,
+        toIndicatorNumber(payload.trendOscillation),
+        toIndicatorNumber(payload.averageAmplitude),
         safeStringify(payload.metadata || null)
       ]
     )
+  }
+  // 指标字段缺失时只写 NULL，不会覆盖旧值；这里汇总提示，避免“写空”被静默忽略
+  if (missingAtr > 0 || missingVolatility > 0) {
+    global.logger && global.logger.warn('指标写入存在缺失字段（对应列将保持旧值）', {
+      total: entries.length,
+      missingAtr,
+      missingVolatility
+    })
   }
   await loadCacheFromDatabase()
   return cache.indicatorMaps

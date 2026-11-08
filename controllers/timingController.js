@@ -12,9 +12,20 @@ const {
   getRuntimeStateSync,
   getSymbolListSync
 } = require('../services/runtimeDataService')
-const { updateAllExchangeInfo } = require('../services/marketCacheService')
+const { updateAllExchangeInfo, updateAllATR } = require('../services/marketCacheService')
 const { executeScheduledOrders } = require('../services/tradeExecutionService')
 const { setTakeProfit, deleteAllInvalidOrders } = require('../services/positionLifecycleService')
+const { sendAlertForEvent } = require('../services/alertService')
+const {
+  runPreflight,
+  recordPostTradeStart,
+  recordPostTradeDone,
+  checkUnfinishedPostTrade
+} = require('../services/tradingOpsService')
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
 
 async function updateTime() {
   const dateObj1 = new Date()
@@ -91,12 +102,33 @@ async function refreshMarketCacheJob() {
     global.logger.info(`当前运行链路: ${chainStatus.effectiveChain}`)
     global.logger.info('更新合约对开始')
     await updateAllExchangeInfo()
+    // 指标刷新可能在 updateAllExchangeInfo 里已异步启动，这里等待同一次执行完成
+    const indicatorOk = await updateAllATR().catch(error => {
+      global.errorLogger('指标刷新失败:', error?.message || error)
+      return false
+    })
+    global.logger.info('07:00 数据刷新完成', { indicatorOk })
+    // 盘前预检：只复用缓存 + 1 次账户查询，失败会在 08:00 之前告警
+    await runPreflight({ stage: '07:00' })
   } catch (error) {
     global.errorLogger('更新合约对失败', error)
   }
 }
 
+async function runStep(name, step) {
+  const startedAt = Date.now()
+  try {
+    await step()
+    global.logger.info('后置任务完成', { name, costMs: Date.now() - startedAt })
+    return { name, ok: true, costMs: Date.now() - startedAt }
+  } catch (error) {
+    global.errorLogger(`后置任务失败: ${name}`, error?.message || error)
+    return { name, ok: false, costMs: Date.now() - startedAt, error: error?.message || String(error) }
+  }
+}
+
 async function executeTradingJob() {
+  let started = false
   try {
     const settings = await getSettings().catch(() => ({ trading_enabled: true, risk_control_enabled: true, runtime_primary_chain: 'db' }))
     const chainStatus = await getRuntimeChainStatus(settings)
@@ -110,30 +142,39 @@ async function executeTradingJob() {
     }
 
     global.logger.info('获取下单交易数据下单')
+    await recordPostTradeStart({ tradingMode: process.env.TRADING_MODE || 'paper' })
+    started = true
+
     await executeScheduledOrders()
 
-    setTimeout(async () => {
-      try {
-        if (!settings.risk_control_enabled) {
-          global.logger.info('风险控制开关关闭，跳过止盈与无效委托清理')
-          return
-        }
-        global.logger.info('开始仓位止盈设置')
-        await setTakeProfit()
-        setTimeout(async () => {
-          try {
-            global.logger.info('删除无效委托')
-            await deleteAllInvalidOrders(true)
-          } catch (error) {
-            global.errorLogger('删除无效委托失败', error)
-          }
-        }, 10000)
-      } catch (error) {
-        global.errorLogger('止盈设置失败', error)
-      }
-    }, 3000)
+    const steps = []
+    if (!settings.risk_control_enabled) {
+      global.logger.info('风险控制开关关闭，跳过止盈与无效委托清理')
+      steps.push({ name: 'risk_control', ok: true, skipped: true })
+    } else {
+      // 保留原有节奏：先给交易所几秒钟结算，再设置止盈/移动止损
+      await sleep(3000)
+      steps.push(await runStep('setTakeProfit', setTakeProfit))
+      await sleep(10000)
+      steps.push(await runStep('deleteAllInvalidOrders', () => deleteAllInvalidOrders(true)))
+    }
+
+    const allOk = steps.every(step => step.ok)
+    await recordPostTradeDone(allOk ? 'ok' : 'partial', { steps })
   } catch (error) {
-    global.errorLogger('定时下单任务失败', error)
+    global.errorLogger('定时下单任务失败', error?.message || error)
+    if (started) {
+      await recordPostTradeDone('failed', { reason: error?.message || String(error) })
+    }
+    // 日线未收盘 / 行情全部不可用属于"主动放弃"，必须显式告警，避免静默错过当天
+    if (error && (error.code === 'MARKET_DATA_NOT_ROLLED' || error.code === 'MARKET_DATA_UNAVAILABLE')) {
+      await sendAlertForEvent({
+        level: 'error',
+        category: error.code === 'MARKET_DATA_NOT_ROLLED' ? 'market_data_not_rolled' : 'market_data_unavailable',
+        message: error.message,
+        payload: { reason: error.message }
+      }).catch(() => {})
+    }
   }
 }
 
@@ -142,6 +183,9 @@ module.exports = async function startTimingJobs() {
   await initData().catch(error => {
     global.errorLogger('初始化数据失败', error)
   })
+  await checkUnfinishedPostTrade().catch(error => {
+    global.errorLogger('检查未完成后置任务失败:', error?.message || error)
+  })
 
   schedule.scheduleJob('4 0 7 * * *', async function () {
     await refreshMarketCacheJob()
@@ -149,6 +193,10 @@ module.exports = async function startTimingJobs() {
 
   schedule.scheduleJob('10 0 8 * * *', async function () {
     await executeTradingJob()
+  })
+  global.logger.info('定时任务已注册', {
+    preflightJob: '07:00:04 刷新交易对 + 指标 + 盘前预检',
+    tradingJob: '08:00:10 信号 + 下单 + 止盈 + 清理'
   })
 }
 

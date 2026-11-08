@@ -1,5 +1,4 @@
-const axios = require('axios')
-const { apiDomainContract } = require('../config/config')
+const { publicContractAxios } = require('../axiosInstance/axiosInstance')
 const { getTradingParameters } = require('./tradingParameterService')
 
 const DEFAULT_TREND_FILTER_CONFIG = {
@@ -19,10 +18,6 @@ const TREND_DOWN = 'down'
 const TREND_NEUTRAL = 'neutral'
 const CACHE_TTL_MS = Math.max(Number(process.env.TREND_FILTER_CACHE_TTL_MS || 10 * 60 * 1000), 60 * 1000)
 const trendCache = new Map()
-const publicContractAxios = axios.create({
-  baseURL: apiDomainContract,
-  timeout: 30000
-})
 
 function toNumber(value, fallback = 0) {
   const num = Number(value)

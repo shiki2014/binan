@@ -102,28 +102,136 @@ const createBaseConfig = (baseURL) => ({
   ...(httpsAgent && { httpsAgent })
 })
 
+// 公共行情实例：不签名、不带 API Key，但仍共享全局队列与代理/重试策略
+const createPublicConfig = (baseURL) => ({
+  baseURL,
+  headers: {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'User-Agent': 'Mozilla/5.0 (compatible; BinanceAPI/1.0)'
+  },
+  transformResponse,
+  timeout: 30000, // 30秒超时
+  ...(httpsAgent && { httpsAgent })
+})
+
 // 创建axios实例
 const spotsAxios = axios.create(createBaseConfig(apiDomain1))
 const contractAxios = axios.create(createBaseConfig(apiDomainContract))
+const publicContractAxios = axios.create(createPublicConfig(apiDomainContract))
+
+const SIGNED_BODY_METHODS = ['post', 'put', 'patch']
+// 允许自动重试的方法：只读或幂等（撤单可重复执行，重复删除只会返回“订单不存在”）
+// POST/PUT/PATCH 属于状态变更，重放可能造成重复下单，一律不自动重试
+const SAFE_RETRY_METHODS = ['get', 'head', 'options', 'delete']
+
+function resolvePayloadKey(method) {
+  return SIGNED_BODY_METHODS.includes(method) ? 'data' : 'params'
+}
+
+// ==================== 服务器时间同步 ====================
+// 生产环境曾出现 13 次 -1021（时间戳超出 recvWindow）。主机时钟不可避免会漂移，
+// 这里改为"请求级时间补偿"：用 /fapi/v1/time 算出与币安的偏差，签名时统一使用补偿后的时间。
+const TIME_SYNC_INTERVAL_MS = 10 * 60 * 1000
+const TIME_SYNC_ERROR_CODE = -1021
+const TIME_SYNC_MAX_RETRY = 1
+
+let serverTimeOffsetMs = 0
+let lastTimeSyncAt = 0
+let timeSyncInFlight = null
+
+const timeSyncClient = axios.create({
+  baseURL: apiDomainContract,
+  timeout: 5000, // 启动阶段会等待一次同步，超时不宜过长
+  ...(httpsAgent && { httpsAgent })
+})
+
+// 可在测试中替换，避免真实发请求
+let timeSyncFetcher = () => timeSyncClient.get('/fapi/v1/time')
+
+function __setTimeSyncFetcherForTest(fetcher) {
+  timeSyncFetcher = typeof fetcher === 'function' ? fetcher : (() => timeSyncClient.get('/fapi/v1/time'))
+}
+
+function getServerTimeOffset() {
+  return serverTimeOffsetMs
+}
+
+function __setServerTimeOffsetForTest(offsetMs) {
+  serverTimeOffsetMs = Number(offsetMs) || 0
+  lastTimeSyncAt = Date.now()
+}
+
+// 签名用的当前时间（已补偿本机与币安的偏差）
+function getSyncedNow() {
+  return Date.now() + serverTimeOffsetMs
+}
+
+async function syncServerTime(force = false) {
+  if (!force && lastTimeSyncAt && Date.now() - lastTimeSyncAt < TIME_SYNC_INTERVAL_MS) {
+    return serverTimeOffsetMs
+  }
+  if (timeSyncInFlight) {
+    return timeSyncInFlight
+  }
+  timeSyncInFlight = (async () => {
+    try {
+      const startedAt = Date.now()
+      const res = await timeSyncFetcher()
+      const finishedAt = Date.now()
+      const serverTime = Number(res && res.data && res.data.serverTime)
+      if (!Number.isFinite(serverTime) || serverTime <= 0) {
+        return serverTimeOffsetMs
+      }
+      const roundTrip = Math.max(finishedAt - startedAt, 0)
+      const nextOffset = serverTime - (startedAt + Math.round(roundTrip / 2))
+      const changed = Math.abs(nextOffset - serverTimeOffsetMs) > 20
+      serverTimeOffsetMs = nextOffset
+      lastTimeSyncAt = Date.now()
+      if (changed && Math.abs(serverTimeOffsetMs) > 1000 && global.logger) {
+        global.logger.warn('本机与币安服务器时间存在偏差，已启用时间补偿', {
+          offsetMs: serverTimeOffsetMs,
+          roundTripMs: roundTrip
+        })
+      }
+      return serverTimeOffsetMs
+    } catch (error) {
+      if (global.errorLogger) {
+        global.errorLogger('同步服务器时间失败:', error?.message || error)
+      }
+      return serverTimeOffsetMs
+    }
+  })().finally(() => {
+    timeSyncInFlight = null
+  })
+  return timeSyncInFlight
+}
+
+// 偏差过期时在后台刷新，不阻塞当前请求
+function refreshServerTimeIfStale() {
+  if (timeSyncInFlight) return
+  if (lastTimeSyncAt && Date.now() - lastTimeSyncAt < TIME_SYNC_INTERVAL_MS) return
+  syncServerTime().catch(() => {})
+}
 
 // 请求配置函数
+// 注意：该函数会被请求拦截器重复执行（自动重试时会重放同一份 config），
+// 因此必须先剔除上一次的 signature，否则待签名串会带上旧签名，交易所验签必然失败。
 function setConfig(config) {
-  // 添加时间戳
-  const timestamp = Date.now()
+  refreshServerTimeIfStale()
+  const timestamp = getSyncedNow()
+  const method = String(config.method || 'get').toLowerCase()
+  const payloadKey = resolvePayloadKey(method)
+  const rawPayload = config[payloadKey]
 
-  if (['get', 'GET', 'delete', 'DELETE'].includes(config.method)) {
-    config.params = normalizeObjectForRequest(config.params)
-    config.params.timestamp = timestamp
-    const queryString = objectToUrlParams(config.params)
-    config.params.signature = getSignature(queryString)
+  if (rawPayload !== undefined && rawPayload !== null && (typeof rawPayload !== 'object' || Array.isArray(rawPayload))) {
+    throw new Error(`签名请求的 ${payloadKey} 必须是对象`)
   }
-  if (['post', 'POST', 'put', 'PUT'].includes(config.method)) {
-    config.data = normalizeObjectForRequest(config.data)
-    config.data.timestamp = timestamp
 
-    const dataString = objectToUrlParams(config.data)
-    config.data.signature = getSignature(dataString)
-  }
+  const payload = normalizeObjectForRequest(rawPayload)
+  delete payload.signature
+  payload.timestamp = timestamp
+  payload.signature = getSignature(objectToUrlParams(payload))
+  config[payloadKey] = payload
 
   return config
 }
@@ -229,6 +337,21 @@ function createSmartRetryInterceptor(axiosInstance) {
         config._retryCount = 0;
       }
 
+      // 时间戳超出 recvWindow（-1021）：请求未被交易所执行，补偿时间后重放一次是安全的
+      if (getResponseErrorCode(error) === TIME_SYNC_ERROR_CODE
+        && (config._timeSyncRetryCount || 0) < TIME_SYNC_MAX_RETRY) {
+        config._timeSyncRetryCount = (config._timeSyncRetryCount || 0) + 1;
+        await syncServerTime(true);
+        if (global.logger) {
+          global.logger.warn('请求时间戳超出 recvWindow，已补偿服务器时间后重试', {
+            url: config.url,
+            method: config.method,
+            offsetMs: serverTimeOffsetMs
+          });
+        }
+        return axiosInstance(config);
+      }
+
       // 判断是否应该重试
       const shouldRetry = shouldRetryRequest(error, config, retryConfig);
 
@@ -247,13 +370,61 @@ function createSmartRetryInterceptor(axiosInstance) {
         return axiosInstance(config);
       }
 
+      // 非重试请求（下单等）遇到网络/超时类错误时，执行状态未知，必须显式留痕
+      if (!isRetryableRequest(config) && isTransportRetryable(error)) {
+        logNoRetryFailure(error, config);
+      }
+
       return handleError(error);
     }
   );
 }
 
+// 判断该请求是否允许自动重试
+// - 调用方可用 config.retryable 显式覆盖
+// - 只有只读/幂等方法（GET/HEAD/OPTIONS/DELETE）才重试：
+//   POST/PUT/PATCH 重放可能产生重复订单，且超时后交易所侧可能已经成交
+function isRetryableRequest(config) {
+  if (!config) return false
+  if (config.retryable === false) return false
+  if (config.retryable === true) return true
+  const method = String(config.method || 'get').toLowerCase()
+  return SAFE_RETRY_METHODS.includes(method)
+}
+
+// 判断是否属于“传输层可重试”的错误（与具体接口无关）
+function isTransportRetryable(error) {
+  if (isNetworkError(error)) return true;
+  if (isBackendTimeoutError(error)) return true;
+  if (isProxyError(error)) return true;
+  if (error.response && error.response.status >= 500) return true;
+  if (error.response && error.response.status === 429) return true;
+  return error.code === 'ECONNABORTED';
+}
+
+// 记录“不可重试请求”的失败，提示执行状态未知
+function logNoRetryFailure(error, config) {
+  const message = '❌ 不可重试请求失败：执行状态未知，请人工核对交易所侧结果';
+  const detail = {
+    url: config?.url,
+    method: config?.method,
+    status: error.response?.status,
+    code: error.code,
+    reason: error.message
+  };
+  if (global.errorLogger) {
+    global.errorLogger(message, detail);
+  } else {
+    console.error(`[不重试] ${message}`, detail);
+  }
+}
+
 // 判断是否应该重试
 function shouldRetryRequest(error, config, retryConfig) {
+  if (!isRetryableRequest(config)) {
+    return false;
+  }
+
   // 网络错误
   if (isNetworkError(error)) {
     return true;
@@ -396,7 +567,10 @@ function getErrorType(error) {
 }
 
 // 队列拦截器：使用请求拦截器实现队列控制
-function createImprovedQueueInterceptor(axiosInstance) {
+// 说明：所有实例共享同一个全局队列，保证同一时刻对币安的请求总量受控。
+// options.sign === false 时只排队、不签名（用于公共行情接口，避免把 API Key 带上去）。
+function createQueueInterceptor(axiosInstance, options = {}) {
+  const shouldSign = options.sign !== false
   // 使用静态变量或全局变量来确保多实例间的协调
   if (!global.apiRequestQueue) {
     global.apiRequestQueue = {
@@ -409,57 +583,66 @@ function createImprovedQueueInterceptor(axiosInstance) {
   const queue = global.apiRequestQueue;
   const requestInterval = SYSTEM_LIMITS.API_LIMITS.KLINE_REQUEST_INTERVAL;
 
-  axiosInstance.interceptors.request.use(async (config) => {
+  axiosInstance.interceptors.request.use(config => {
     return new Promise((resolve, reject) => {
       // 将请求加入队列
       queue.pendingRequests.push({ config, resolve, reject });
 
       // 处理队列
-      processQueue();
+      drainQueue();
     });
   });
 
-  async function processQueue() {
-    if (queue.processing || queue.pendingRequests.length === 0) {
+  // 串行消费队列。processing 的复位放在 finally 里，
+  // 保证任何异常都不会让队列永久停在“处理中”状态。
+  async function drainQueue() {
+    if (queue.processing) {
       return;
     }
 
     queue.processing = true;
 
-    while (queue.pendingRequests.length > 0) {
-      const { config, resolve, reject } = queue.pendingRequests.shift();
-      try {
-        // 计算需要等待的时间
-        const now = Date.now();
-        const timeSinceLastRequest = now - queue.lastRequestTime;
-
-        if (timeSinceLastRequest < requestInterval) {
-          const waitTime = requestInterval - timeSinceLastRequest;
-          await new Promise(r => setTimeout(r, waitTime));
+    try {
+      while (true) {
+        const item = queue.pendingRequests.shift();
+        if (!item) break;
+        const { config, resolve, reject } = item;
+        try {
+          // 计算需要等待的时间
+          const timeSinceLastRequest = Date.now() - queue.lastRequestTime;
+          if (timeSinceLastRequest < requestInterval) {
+            await new Promise(r => setTimeout(r, requestInterval - timeSinceLastRequest));
+          }
+          // 处理配置（公共接口不需要签名）
+          const processedConfig = shouldSign ? await setConfig(config) : config;
+          // 更新时间
+          queue.lastRequestTime = Date.now();
+          resolve(processedConfig);
+        } catch (error) {
+          reject(error);
         }
-        // 处理配置
-        const processedConfig = await setConfig(config);
-        // 更新时间
-        queue.lastRequestTime = Date.now();
-        resolve(processedConfig);
-      } catch (error) {
-        reject(error);
+      }
+    } finally {
+      queue.processing = false;
+      // 兜底：若复位的同时仍有残留请求，立即重新拉起消费
+      if (queue.pendingRequests.length > 0) {
+        drainQueue();
       }
     }
-
-    queue.processing = false;
   }
 
   return axiosInstance;
 }
 
 // 应用队列拦截器
-createImprovedQueueInterceptor(spotsAxios);
-createImprovedQueueInterceptor(contractAxios);
+createQueueInterceptor(spotsAxios);
+createQueueInterceptor(contractAxios);
+createQueueInterceptor(publicContractAxios, { sign: false });
 
 // 最后设置响应拦截器（智能重试等）
 createSmartRetryInterceptor(spotsAxios)
 createSmartRetryInterceptor(contractAxios)
+createSmartRetryInterceptor(publicContractAxios)
 
 // 健康检查函数
 async function healthCheck() {
@@ -477,5 +660,11 @@ async function healthCheck() {
 module.exports = {
   contractAxios,
   spotsAxios,
-  healthCheck
+  publicContractAxios,
+  healthCheck,
+  syncServerTime,
+  getSyncedNow,
+  getServerTimeOffset,
+  __setTimeSyncFetcherForTest,
+  __setServerTimeOffsetForTest
 }

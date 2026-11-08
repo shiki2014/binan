@@ -170,6 +170,27 @@ async function ensureSchema() {
   await query('CREATE INDEX IF NOT EXISTS idx_position_snapshots_snapshot_id ON position_snapshots(snapshot_id)')
 
   await query(`
+    CREATE TABLE IF NOT EXISTS account_snapshot_rollups (
+      bucket_type TEXT NOT NULL,
+      bucket_start TIMESTAMP NOT NULL,
+      wallet_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+      unrealized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
+      margin_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+      open_positions INTEGER NOT NULL DEFAULT 0,
+      position_notional DOUBLE PRECISION NOT NULL DEFAULT 0,
+      risk_ratio DOUBLE PRECISION NOT NULL DEFAULT 0,
+      margin_balance_min DOUBLE PRECISION NOT NULL DEFAULT 0,
+      margin_balance_max DOUBLE PRECISION NOT NULL DEFAULT 0,
+      sample_count INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (bucket_type, bucket_start)
+    )
+  `)
+
+  await query('CREATE INDEX IF NOT EXISTS idx_account_snapshot_rollups_start ON account_snapshot_rollups(bucket_start)')
+
+  await query(`
     CREATE TABLE IF NOT EXISTS risk_events (
       id BIGSERIAL PRIMARY KEY,
       monitor_event_id BIGINT NOT NULL UNIQUE,
