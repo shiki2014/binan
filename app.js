@@ -151,9 +151,12 @@ async function bootstrap() {
     global.errorLogger('数据库或监控初始化失败，系统继续启动:', error)
   }
 
-  app.listen(port, () => {
+  // 默认只监听回环地址：外部访问统一走 nginx（80 -> 127.0.0.1:3000），
+  // 避免 Node 端口直接暴露在公网。需要直连时显式设置 HOST=0.0.0.0。
+  const host = String(process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
+  app.listen(port, host, () => {
     const tradingMode = (process.env.TRADING_MODE || 'paper').toLowerCase()
-    console.log(`Server started on port ${port}`)
+    console.log(`Server started on ${host}:${port}`)
     global.logger.info('开启系统成功')
     global.logger.info(`交易模式: ${tradingMode}`)
   })
