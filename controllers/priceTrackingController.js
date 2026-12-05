@@ -1,12 +1,9 @@
 // 价格跟踪控制器
-const { getAccountData, getKlines, setStopPrice, getListenKey, getOneOpenOrders } = require('../services/binanceContractService');
+const { getAccountData, getKlines, setStopPrice, getOneOpenOrders } = require('../services/binanceContractService');
 const { klinesInit } = require('./calculatePositionsController');
 const { safeFormatPrice } = require('../utils/precisionUtils');
 const { getATRCompute } = require('../utils/mathUtils');
-const { API_CONFIG, MONITOR_CONFIG } = require('../core/constants');
-const WebSocket = require('ws');
-const { SocksProxyAgent } = require('socks-proxy-agent');
-const agent = new SocksProxyAgent(API_CONFIG.SOCKS_PROXY);
+const { MONITOR_CONFIG } = require('../core/constants');
 const schedule = require('node-schedule');
 const fs = require('fs');
 
@@ -25,44 +22,6 @@ async function getAccountPosition() {
   return allPositions.filter((item) => {
     return Math.abs(item.positionAmt) > 0
   }) // 保证金总余额
-}
-
-
-// 生成一个webSocket跟踪流
-async function getWebSocket() {
-  let data = await getListenKey();
-  let listenKey = data.listenKey;
-  WebSocket.client
-  return new WebSocket(`wss://fstream.binance.com/ws/${listenKey}`, { agent });
-}
-
-
-// 仓位跟踪控制器
-
-// 开始跟踪
-async function startTracking() {
-  let accountPosition = await getAccountPosition()
-  let socket = await getWebSocket()
-  let request = {
-    "method": "SUBSCRIBE",
-    "params":
-      [
-        "btcusdt@aggTrade"
-      ],
-    "id": 1
-  }
-  socket.on('open', () => {
-    console.log('WebSocket connected');
-    socket.send(JSON.stringify(request))
-  });
-
-  socket.on('message', (data) => {
-    // 处理收到的消息
-    console.log(JSON.parse(data));
-  })
-  socket.on('error', (err) => {
-    global.errorLogger(err);
-  });
 }
 
 
@@ -284,7 +243,6 @@ async function setNewStopPrice(symbol, stopPrice, direction) {
 }
 
 module.exports = async function () {
-  // startTracking()
   positionMonitor()
 }
 
