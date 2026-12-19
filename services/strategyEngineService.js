@@ -262,6 +262,39 @@ async function getAllKlines() {
     if (/QUARTER/i.test(String(item.contractType || ''))) return false
     return !blackList.includes(item.symbol) || whiteList.includes(item.symbol)
   })
+  // ===== P0：07:00 预计算品种池 → 08:00 只抓池内 ~60 个品种（不再拉全市场）=====
+  // 快照必须 complete / 同交易日 / 同参数；否则回退到全市场抓取 + 实时过滤。
+  let fetchSymbols = symbols
+  let precomputedUniverse = null
+  try {
+    const universeParams = await getTradingParameters()
+    if (universeParams && universeParams.universe_filter_enabled === true) {
+      const { getValidUniverseSnapshot } = require('./universeService')
+      const snapshot = getValidUniverseSnapshot({ params: universeParams })
+      if (snapshot) {
+        const allowedSet = new Set(snapshot.symbols.map(item => item.symbol))
+        for (const symbol of whiteList) allowedSet.add(symbol)
+        const selected = symbols.filter(item => allowedSet.has(item.symbol))
+        if (selected.length > 0) {
+          fetchSymbols = selected
+          precomputedUniverse = snapshot
+          global.logger.info('品种池：使用 07:00 预计算快照，08:00 仅抓取候选池 K 线', {
+            tradingDate: snapshot.tradingDate,
+            allSymbols: symbols.length,
+            fetchSymbols: selected.length,
+            snapshotTop10: snapshot.meta && snapshot.meta.top10 ? snapshot.meta.top10.slice(0, 5) : []
+          })
+        } else {
+          global.logger.warn('品种池：预计算快照无可匹配当前交易对，回退全市场抓取')
+        }
+      } else {
+        global.logger.warn('品种池：无当日有效预计算快照，回退全市场抓取 + 实时过滤')
+      }
+    }
+  } catch (error) {
+    global.errorLogger('品种池：读取预计算快照失败，回退全市场抓取:', error?.message || error)
+  }
+  const totalSymbols = symbols.length
   const concurrency = getKlineFetchConcurrency()
   const deadline = Date.now() + getKlineFetchDeadlineMs()
   const failedSymbols = []
@@ -270,7 +303,7 @@ async function getAllKlines() {
   let fallbackCount = 0
   const useIncremental = klineSnapshot.isIncrementalEnabled()
 
-  const results = await mapWithConcurrency(symbols, concurrency, async (item) => {
+  const results = await mapWithConcurrency(fetchSymbols, concurrency, async (item) => {
     try {
       // 有快照时只拉 2 根（昨收 + 今开）与快照拼接，等价于一次拉 42 根；
       // 没有快照或拼接校验失败时回退到全量抓取（不产生半截数据）
@@ -311,10 +344,10 @@ async function getAllKlines() {
   }, { shouldStop: () => Date.now() > deadline })
 
   const data = results.filter(Boolean)
-  const dropped = symbols.length - data.length - failedSymbols.length
+  const dropped = fetchSymbols.length - data.length - failedSymbols.length
   if (dropped > 0) {
     global.logger.warn('K线抓取超出时间预算，部分交易对未处理', {
-      total: symbols.length,
+      total: fetchSymbols.length,
       fetched: data.length,
       failed: failedSymbols.length,
       dropped,
@@ -329,17 +362,26 @@ async function getAllKlines() {
   if (failedSymbols.length) {
     global.logger.warn('部分交易对K线获取失败，已跳过', {
       failed: failedSymbols.length,
-      total: symbols.length,
+      total: fetchSymbols.length,
       sample: failedSymbols.slice(0, 10)
     })
   }
   global.logger.info('所有K线数据获取完毕', {
-    total: symbols.length,
+    total: fetchSymbols.length,
+    totalEligibleSymbols: totalSymbols,
     valid: data.length,
+    usedPrecomputedUniverse: Boolean(precomputedUniverse),
     concurrency,
     incremental: incrementalCount,
     fallback: fallbackCount
   })
+  if (precomputedUniverse) {
+    global.logger.info('品种池：预计算快照命中，跳过 08:00 二次排名过滤', {
+      tradingDate: precomputedUniverse.tradingDate,
+      count: data.length
+    })
+    return data
+  }
   // ===== P0 品种池过滤：TradFi 剔除 / 上市时长 / 30 日成交额 / 数量上限 =====
   // 默认经 normalizeParameters 后开启；测试或显式 UNIVERSE_FILTER_ENABLED=0 时跳过。
   try {

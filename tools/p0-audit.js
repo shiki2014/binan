@@ -28,6 +28,7 @@ const { auditPositionProtection } = require(path.join(ROOT, 'services/stopAuditS
 const { findProtectiveStops } = require(path.join(ROOT, 'utils/protectiveStopUtils'))
 const { getExchangeSymbolsSync } = require(path.join(ROOT, 'services/runtimeDataService'))
 const { isTradFiSymbol, isStablecoinSymbol } = require(path.join(ROOT, 'services/strategyEngineService'))
+const { getLastUniverseSnapshot, getValidUniverseSnapshot } = require(path.join(ROOT, 'services/universeService'))
 
 function parseArgs(argv) {
   const args = { peak: 0, noAccount: false, out: '', json: false }
@@ -108,6 +109,30 @@ async function main() {
   addCheck('max_portfolio_heat_pct', config.maxPortfolioHeatPct >= 0.08 && config.maxPortfolioHeatPct <= 0.12, `当前 ${config.maxPortfolioHeatPct * 100}%`)
   addCheck('universe_filter_enabled', params.universe_filter_enabled !== false, 'TradFi/稳定币/上市时长/30日成交额/前 N 过滤')
   addCheck('equity_peak_not_legacy_8000', peakState.importedFromLegacy !== true && Number(peakState.equity) > 0, `当前 ${JSON.stringify(peakState)}；请用真实 HWM 或 set-peak 工具校准`)
+
+  const universeSnapshot = getLastUniverseSnapshot()
+  const validUniverseSnapshot = getValidUniverseSnapshot({ params })
+  report.universeSnapshot = universeSnapshot
+    ? {
+        tradingDate: universeSnapshot.tradingDate,
+        generatedAt: universeSnapshot.generatedAt,
+        complete: universeSnapshot.complete,
+        reason: universeSnapshot.reason,
+        count: Array.isArray(universeSnapshot.symbols) ? universeSnapshot.symbols.length : 0,
+        top10: universeSnapshot.meta && universeSnapshot.meta.top10 ? universeSnapshot.meta.top10 : [],
+        coverage: universeSnapshot.meta ? {
+          exchangeSymbols: universeSnapshot.meta.exchangeSymbols,
+          snapshotSymbols: universeSnapshot.meta.snapshotSymbols,
+          ageEligible: universeSnapshot.meta.ageEligible,
+          missingAgeEligible: universeSnapshot.meta.missingAgeEligible
+        } : null,
+        validForNextRun: Boolean(validUniverseSnapshot)
+      }
+    : null
+  addCheck('universe_snapshot_ready', Boolean(validUniverseSnapshot),
+    universeSnapshot
+      ? `快照 ${universeSnapshot.tradingDate || '-'} complete=${universeSnapshot.complete} count=${Array.isArray(universeSnapshot.symbols) ? universeSnapshot.symbols.length : 0}；无效时 08:00 会回退全市场抓取 + 实时过滤。`
+      : '尚无 07:00 预计算快照（07:00 任务或手动 refreshUniverseSnapshot 后生成）；08:00 会回退全市场抓取。', 'warn')
 
   if (!args.noAccount) {
     try {
@@ -210,6 +235,11 @@ async function main() {
     console.log(`风险预算: ${config.riskBudgetEnabled ? 'ON' : 'OFF'} | 单笔 ${config.riskPerTradePct * 100}% | 最大持仓 ${config.maxOpenPositions} | heat ${config.maxPortfolioHeatPct * 100}% | gross ${config.maxGrossLeverage}x | 最小名义 $${config.riskMinOrderNotional}`)
     console.log(`品种池: filter=${params.universe_filter_enabled} | 排除TradFi=${params.universe_exclude_tradfi} | 排除稳定币=${params.universe_exclude_stablecoins} | 上市≥${params.universe_min_listing_days}天 | 30日成交额≥${params.universe_min_quote_volume_30d} | 最多${params.universe_max_symbols}个`)
     console.log(`equity_peak: ${JSON.stringify(peakState)}${peakOverride ? `（本次按 ${peakOverride} 计算）` : ''}`)
+    if (report.universeSnapshot) {
+      console.log(`品种池快照: ${report.universeSnapshot.tradingDate} complete=${report.universeSnapshot.complete} count=${report.universeSnapshot.count} valid=${report.universeSnapshot.validForNextRun} top10=${report.universeSnapshot.top10.join(', ')}`)
+    } else {
+      console.log('品种池快照: 尚未生成（07:00 预计算后可用）')
+    }
     if (report.account) {
       console.log(`账户: equity ${report.account.totalMarginBalance} | ${report.account.positionCount} 仓 | gross ${report.account.grossNotional} | 浮盈 ${report.account.unrealizedPnl}`)
       console.log(`止损覆盖: ${report.stops.covered}/${report.stops.totalPositions} | missing ${report.stops.missing} | duplicate ${report.stops.duplicate}`)

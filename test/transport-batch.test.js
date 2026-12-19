@@ -82,7 +82,7 @@ const trendParams = {
   trend_filter_fail_mode: 'block'
 }
 const paramStub = stubModule('services/tradingParameterService.js', {
-  getTradingParameters: async () => ({ ...trendParams }),
+  getTradingParameters: async () => ({ ...trendParams, ...(market.universeParams || {}) }),
   getTradingParameterValue: async () => 0.001
 })
 
@@ -92,7 +92,9 @@ const market = {
   exchangeInfoHandler: null,
   accountHandler: null,
   klinesHandler: null,
-  upserted: null
+  upserted: null,
+  universeParams: {},
+  runtimeState: {}
 }
 
 stubModule('services/binanceContractService.js', {
@@ -114,7 +116,7 @@ stubModule('services/runtimeDataService.js', {
     market.upserted = payload
   },
   setRuntimeState: async () => {},
-  getRuntimeStateSync: () => null,
+  getRuntimeStateSync: key => (market.runtimeState && market.runtimeState[key]) || null,
   replaceSymbolList: async () => {}
 })
 
@@ -452,6 +454,105 @@ test('updateAllExchangeInfo：指标子任务失败不会产生未处理 rejecti
   assert.strictEqual(await marketCache.updateAllExchangeInfo(), true)
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.deepStrictEqual(unhandled, [], `出现未处理 rejection: ${unhandled.map(String).join(' | ')}`)
+})
+
+// ================= 5. P0 07:00 品种池预计算复用 =================
+test('getAllKlines：有当日有效品种池快照时，08:00 只抓池内品种', async () => {
+  const universeService = require('../services/universeService')
+  const oldOnboard = Date.now() - 365 * 86400000
+  market.exchangeSymbols = ['AUSDT', 'BUSDT', 'CUSDT', 'DUSDT'].map(symbol => ({
+    symbol,
+    status: 'TRADING',
+    contractType: 'PERPETUAL',
+    onboardDate: oldOnboard,
+    quantityPrecision: 3,
+    pricePrecision: 2,
+    filters: []
+  }))
+  market.universeParams = {
+    universe_filter_enabled: true,
+    universe_exclude_tradfi: true,
+    universe_exclude_stablecoins: true,
+    universe_min_listing_days: 90,
+    universe_min_quote_volume_30d: 0,
+    universe_max_symbols: 2
+  }
+  const params = await require('../services/tradingParameterService').getTradingParameters()
+  market.runtimeState = {
+    universe_daily: {
+      version: universeService.UNIVERSE_SNAPSHOT_VERSION,
+      tradingDate: universeService.getTradingDateKey(new Date()),
+      generatedAt: new Date().toISOString(),
+      builtAt: Date.now(),
+      complete: true,
+      enabled: true,
+      paramKey: universeService.getUniverseParamKey(params),
+      params: universeService.toUniverseConfig(params),
+      symbols: [{ symbol: 'AUSDT', rank: 1 }, { symbol: 'BUSDT', rank: 2 }],
+      meta: { top10: ['AUSDT', 'BUSDT'] }
+    }
+  }
+  const calls = []
+  market.klinesHandler = async symbol => {
+    calls.push(symbol)
+    return { data: buildKlines(30) }
+  }
+  try {
+    const data = await strategyEngine.getAllKlines()
+    assert.deepStrictEqual(calls, ['AUSDT', 'BUSDT'], '只应抓取预计算品种池内的品种')
+    assert.deepStrictEqual(data.map(item => item.symbol), ['AUSDT', 'BUSDT'])
+  } finally {
+    market.universeParams = {}
+    market.runtimeState = {}
+  }
+})
+
+test('getAllKlines：品种池快照参数已变化/过期时回退全市场', async () => {
+  const universeService = require('../services/universeService')
+  market.exchangeSymbols = ['AUSDT', 'BUSDT', 'CUSDT'].map(symbol => ({
+    symbol,
+    status: 'TRADING',
+    contractType: 'PERPETUAL',
+    onboardDate: Date.now() - 365 * 86400000,
+    quantityPrecision: 3,
+    pricePrecision: 2,
+    filters: []
+  }))
+  market.universeParams = {
+    universe_filter_enabled: true,
+    universe_exclude_tradfi: true,
+    universe_exclude_stablecoins: true,
+    universe_min_listing_days: 90,
+    universe_min_quote_volume_30d: 0,
+    universe_max_symbols: 2
+  }
+  const params = await require('../services/tradingParameterService').getTradingParameters()
+  market.runtimeState = {
+    universe_daily: {
+      version: universeService.UNIVERSE_SNAPSHOT_VERSION,
+      tradingDate: universeService.getTradingDateKey(new Date()),
+      generatedAt: new Date().toISOString(),
+      builtAt: Date.now(),
+      complete: true,
+      enabled: true,
+      // 故意写一个不同的参数指纹：maxSymbols 改了，旧快照必须作废
+      paramKey: 'stale-param-key',
+      symbols: [{ symbol: 'AUSDT' }],
+      meta: { top10: ['AUSDT'] }
+    }
+  }
+  const calls = []
+  market.klinesHandler = async symbol => {
+    calls.push(symbol)
+    return { data: buildKlines(30) }
+  }
+  try {
+    await strategyEngine.getAllKlines()
+    assert.deepStrictEqual(calls.sort(), ['AUSDT', 'BUSDT', 'CUSDT'], '快照失效时必须回退全市场抓取')
+  } finally {
+    market.universeParams = {}
+    market.runtimeState = {}
+  }
 })
 
 ;(async () => {

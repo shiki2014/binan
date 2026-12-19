@@ -14,6 +14,7 @@ const {
 } = require('../services/runtimeDataService')
 const { reconcileEquityPeak } = require('../services/riskBudgetService')
 const { updateAllExchangeInfo, updateAllATR } = require('../services/marketCacheService')
+const { refreshUniverseSnapshot } = require('../services/universeService')
 const { executeScheduledOrders } = require('../services/tradeExecutionService')
 const { setTakeProfit, deleteAllInvalidOrders } = require('../services/positionLifecycleService')
 const { sendAlertForEvent } = require('../services/alertService')
@@ -118,7 +119,18 @@ async function refreshMarketCacheJob() {
       global.errorLogger('指标刷新失败:', error?.message || error)
       return false
     })
-    global.logger.info('07:00 数据刷新完成', { indicatorOk })
+    // 07:00 预计算当日品种池：直接复用刚刷新的 klineSnapshot（30 日 quoteVolume），
+    // 08:00 策略只抓候选池，不再全市场拉 760 个品种。
+    const universe = await refreshUniverseSnapshot().catch(error => {
+      global.errorLogger('07:00 品种池预计算失败，08:00 将回退全市场抓取:', error?.message || error)
+      return null
+    })
+    global.logger.info('07:00 数据刷新完成', {
+      indicatorOk,
+      universeComplete: Boolean(universe && universe.complete),
+      universeCount: universe && Array.isArray(universe.symbols) ? universe.symbols.length : 0,
+      universeReason: universe && universe.reason
+    })
     // 盘前预检：只复用缓存 + 1 次账户查询，失败会在 08:00 之前告警
     await runPreflight({ stage: '07:00' })
   } catch (error) {
