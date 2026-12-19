@@ -16,7 +16,27 @@ const DEFAULT_TRADING_PARAMETERS = {
   trend_filter_slope_lookback: Number(process.env.TREND_FILTER_SLOPE_LOOKBACK || 5),
   trend_filter_deadband_pct: Number(process.env.TREND_FILTER_DEADBAND_PCT || 0.002),
   trend_filter_neutral_policy: process.env.TREND_FILTER_NEUTRAL_POLICY || 'allow',
-  trend_filter_fail_mode: process.env.TREND_FILTER_FAIL_MODE || 'block'
+  trend_filter_fail_mode: process.env.TREND_FILTER_FAIL_MODE || 'block',
+  // ===== P0 风险预算 / 仓位限制（默认开启；显式 RISK_BUDGET_ENABLED=0 可回退旧公式）=====
+  risk_budget_enabled: process.env.RISK_BUDGET_ENABLED !== '0',
+  risk_min_order_notional: Number(process.env.RISK_MIN_ORDER_NOTIONAL || 50),
+  risk_per_trade_pct: Number(process.env.RISK_PER_TRADE_PCT || 0.005),
+  max_open_positions: Number(process.env.MAX_OPEN_POSITIONS || 12),
+  max_portfolio_heat_pct: Number(process.env.MAX_PORTFOLIO_HEAT_PCT || 0.10),
+  max_gross_leverage: Number(process.env.MAX_GROSS_LEVERAGE || 1.5),
+  max_single_order_notional_pct: Number(process.env.MAX_SINGLE_ORDER_NOTIONAL_PCT || 0.15),
+  max_symbol_notional_pct: Number(process.env.MAX_SYMBOL_NOTIONAL_PCT || 0.20),
+  max_daily_order_notional_pct: Number(process.env.MAX_DAILY_ORDER_NOTIONAL_PCT || 1.0),
+  drawdown_half_at_pct: Number(process.env.DRAWDOWN_HALF_AT_PCT || 0.15),
+  drawdown_stop_at_pct: Number(process.env.DRAWDOWN_STOP_AT_PCT || 0.20),
+  missing_stop_risk_pct: Number(process.env.MISSING_STOP_RISK_PCT || 0.10),
+  // ===== P0 品种池过滤（不满足条件的不参与新开/加仓；已有持仓仍可管理/移动止损）=====
+  universe_filter_enabled: process.env.UNIVERSE_FILTER_ENABLED !== '0',
+  universe_exclude_tradfi: process.env.UNIVERSE_EXCLUDE_TRADFI !== '0',
+  universe_exclude_stablecoins: process.env.UNIVERSE_EXCLUDE_STABLECOINS !== '0',
+  universe_min_listing_days: Number(process.env.UNIVERSE_MIN_LISTING_DAYS || 90),
+  universe_min_quote_volume_30d: Number(process.env.UNIVERSE_MIN_QUOTE_VOLUME_30D || 10000000),
+  universe_max_symbols: Number(process.env.UNIVERSE_MAX_SYMBOLS || 60)
 }
 
 function parseValue(raw) {
@@ -57,6 +77,18 @@ function normalizeParameters(input = {}) {
     : Math.max(60, normalizedFastPeriod + 1)
   const trendFilterSlopeLookback = Math.floor(Number(input.trend_filter_slope_lookback))
   const trendFilterDeadbandPct = Number(input.trend_filter_deadband_pct)
+  const positiveOr = (value, fallback) => {
+    const num = Number(value)
+    return Number.isFinite(num) && num > 0 ? num : fallback
+  }
+  const nonNegativeOr = (value, fallback) => {
+    const num = Number(value)
+    return Number.isFinite(num) && num >= 0 ? num : fallback
+  }
+  const percentOr = (value, fallback, max) => {
+    const num = Number(value)
+    return Number.isFinite(num) && num > 0 && num <= max ? num : fallback
+  }
 
   return {
     min_order_notional: Number.isFinite(minOrderNotional) && minOrderNotional > 0 ? minOrderNotional : 5,
@@ -73,7 +105,25 @@ function normalizeParameters(input = {}) {
     trend_filter_slope_lookback: Number.isFinite(trendFilterSlopeLookback) && trendFilterSlopeLookback >= 1 ? trendFilterSlopeLookback : 5,
     trend_filter_deadband_pct: Number.isFinite(trendFilterDeadbandPct) && trendFilterDeadbandPct >= 0 && trendFilterDeadbandPct <= 0.05 ? trendFilterDeadbandPct : 0.002,
     trend_filter_neutral_policy: normalizeOption(input.trend_filter_neutral_policy, ['allow', 'block'], 'allow'),
-    trend_filter_fail_mode: normalizeOption(input.trend_filter_fail_mode, ['allow', 'block'], 'block')
+    trend_filter_fail_mode: normalizeOption(input.trend_filter_fail_mode, ['allow', 'block'], 'block'),
+    risk_budget_enabled: toBoolean(input.risk_budget_enabled, true),
+    risk_min_order_notional: positiveOr(input.risk_min_order_notional, 50),
+    risk_per_trade_pct: percentOr(input.risk_per_trade_pct, 0.005, 0.05),
+    max_open_positions: Math.floor(positiveOr(input.max_open_positions, 12)),
+    max_portfolio_heat_pct: percentOr(input.max_portfolio_heat_pct, 0.10, 1),
+    max_gross_leverage: positiveOr(input.max_gross_leverage, 1.5),
+    max_single_order_notional_pct: percentOr(input.max_single_order_notional_pct, 0.15, 1),
+    max_symbol_notional_pct: percentOr(input.max_symbol_notional_pct, 0.20, 2),
+    max_daily_order_notional_pct: percentOr(input.max_daily_order_notional_pct, 1.0, 5),
+    drawdown_half_at_pct: nonNegativeOr(input.drawdown_half_at_pct, 0.15),
+    drawdown_stop_at_pct: nonNegativeOr(input.drawdown_stop_at_pct, 0.20),
+    missing_stop_risk_pct: percentOr(input.missing_stop_risk_pct, 0.10, 0.5),
+    universe_filter_enabled: toBoolean(input.universe_filter_enabled, true),
+    universe_exclude_tradfi: toBoolean(input.universe_exclude_tradfi, true),
+    universe_exclude_stablecoins: toBoolean(input.universe_exclude_stablecoins, true),
+    universe_min_listing_days: Math.floor(nonNegativeOr(input.universe_min_listing_days, 90)),
+    universe_min_quote_volume_30d: nonNegativeOr(input.universe_min_quote_volume_30d, 10000000),
+    universe_max_symbols: Math.floor(positiveOr(input.universe_max_symbols, 60))
   }
 }
 
@@ -125,6 +175,49 @@ function validateTradingParameterUpdate(payload = {}) {
       throw new Error(`${field} 必须是大于 0 的数字`)
     }
     output[field] = value
+  }
+  // ===== P0 风险预算 / 品种池参数 =====
+  const booleanRiskFields = ['risk_budget_enabled', 'universe_filter_enabled', 'universe_exclude_tradfi', 'universe_exclude_stablecoins']
+  for (const field of booleanRiskFields) {
+    if (Object.prototype.hasOwnProperty.call(payload, field)) {
+      output[field] = toBoolean(payload[field], true)
+    }
+  }
+  const riskPercentRanges = {
+    risk_per_trade_pct: [0, 0.05],
+    max_portfolio_heat_pct: [0.01, 1],
+    max_single_order_notional_pct: [0.001, 1],
+    max_symbol_notional_pct: [0.001, 2],
+    max_daily_order_notional_pct: [0.001, 5],
+    drawdown_half_at_pct: [0, 1],
+    drawdown_stop_at_pct: [0, 1],
+    missing_stop_risk_pct: [0.001, 0.5]
+  }
+  for (const [field, [min, max]] of Object.entries(riskPercentRanges)) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) continue
+    const value = Number(payload[field])
+    if (!Number.isFinite(value) || value < min || value > max) {
+      throw new Error(`${field} 必须在 [${min}, ${max}] 范围内`)
+    }
+    output[field] = value
+  }
+  const positiveRiskFields = ['max_open_positions', 'max_gross_leverage', 'universe_max_symbols', 'risk_min_order_notional']
+  for (const field of positiveRiskFields) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) continue
+    const value = Number(payload[field])
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`${field} 必须是大于 0 的数字`)
+    }
+    output[field] = field === 'max_open_positions' || field === 'universe_max_symbols' ? Math.floor(value) : value
+  }
+  const nonNegativeRiskFields = ['universe_min_listing_days', 'universe_min_quote_volume_30d']
+  for (const field of nonNegativeRiskFields) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) continue
+    const value = Number(payload[field])
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`${field} 必须是非负数字`)
+    }
+    output[field] = field === 'universe_min_listing_days' ? Math.floor(value) : value
   }
   if (Object.prototype.hasOwnProperty.call(payload, 'trend_filter_enabled')) {
     output.trend_filter_enabled = toBoolean(payload.trend_filter_enabled, true)

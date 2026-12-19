@@ -389,7 +389,26 @@ async function seedDefaults() {
     trend_filter_slope_lookback: Number(process.env.TREND_FILTER_SLOPE_LOOKBACK || 5),
     trend_filter_deadband_pct: Number(process.env.TREND_FILTER_DEADBAND_PCT || 0.002),
     trend_filter_neutral_policy: process.env.TREND_FILTER_NEUTRAL_POLICY || 'allow',
-    trend_filter_fail_mode: process.env.TREND_FILTER_FAIL_MODE || 'block'
+    trend_filter_fail_mode: process.env.TREND_FILTER_FAIL_MODE || 'block',
+    // P0 风险预算 / 组合风险 / 品种池
+    risk_budget_enabled: process.env.RISK_BUDGET_ENABLED !== '0',
+    risk_min_order_notional: Number(process.env.RISK_MIN_ORDER_NOTIONAL || 50),
+    risk_per_trade_pct: Number(process.env.RISK_PER_TRADE_PCT || 0.005),
+    max_open_positions: Number(process.env.MAX_OPEN_POSITIONS || 12),
+    max_portfolio_heat_pct: Number(process.env.MAX_PORTFOLIO_HEAT_PCT || 0.10),
+    max_gross_leverage: Number(process.env.MAX_GROSS_LEVERAGE || 1.5),
+    max_single_order_notional_pct: Number(process.env.MAX_SINGLE_ORDER_NOTIONAL_PCT || 0.15),
+    max_symbol_notional_pct: Number(process.env.MAX_SYMBOL_NOTIONAL_PCT || 0.20),
+    max_daily_order_notional_pct: Number(process.env.MAX_DAILY_ORDER_NOTIONAL_PCT || 1.0),
+    drawdown_half_at_pct: Number(process.env.DRAWDOWN_HALF_AT_PCT || 0.15),
+    drawdown_stop_at_pct: Number(process.env.DRAWDOWN_STOP_AT_PCT || 0.20),
+    missing_stop_risk_pct: Number(process.env.MISSING_STOP_RISK_PCT || 0.10),
+    universe_filter_enabled: process.env.UNIVERSE_FILTER_ENABLED !== '0',
+    universe_exclude_tradfi: process.env.UNIVERSE_EXCLUDE_TRADFI !== '0',
+    universe_exclude_stablecoins: process.env.UNIVERSE_EXCLUDE_STABLECOINS !== '0',
+    universe_min_listing_days: Number(process.env.UNIVERSE_MIN_LISTING_DAYS || 90),
+    universe_min_quote_volume_30d: Number(process.env.UNIVERSE_MIN_QUOTE_VOLUME_30D || 10000000),
+    universe_max_symbols: Number(process.env.UNIVERSE_MAX_SYMBOLS || 60)
   }
   const tradingKeys = Object.keys(tradingDefaults)
   for (const key of tradingKeys) {

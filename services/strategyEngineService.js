@@ -2,6 +2,7 @@
 const { getKlines } = require('./binanceContractService')
 const { getATRCompute } = require('../utils/mathUtils')
 const { mapWithConcurrency } = require('../utils/concurrencyUtils')
+const { getTradingParameters } = require('./tradingParameterService')
 const klineSnapshot = require('./klineSnapshotService')
 const {
   LIST_TYPES,
@@ -339,7 +340,127 @@ async function getAllKlines() {
     incremental: incrementalCount,
     fallback: fallbackCount
   })
+  // ===== P0 品种池过滤：TradFi 剔除 / 上市时长 / 30 日成交额 / 数量上限 =====
+  // 默认经 normalizeParameters 后开启；测试或显式 UNIVERSE_FILTER_ENABLED=0 时跳过。
+  try {
+    const params = await getTradingParameters()
+    if (params && params.universe_filter_enabled === true) {
+      const filtered = filterUniverse(data, allExchangeInfo, params)
+      if (filtered.data.length === 0) {
+        const error = new Error('品种池过滤后为空，放弃本轮下单（请检查流动性/上市时长阈值）')
+        error.code = 'UNIVERSE_FILTER_EMPTY'
+        throw error
+      }
+      global.logger.info('品种池过滤完成', filtered.meta)
+      return filtered.data
+    }
+  } catch (error) {
+    if (error && error.code === 'UNIVERSE_FILTER_EMPTY') throw error
+    global.errorLogger('品种池过滤失败，本轮跳过过滤（不阻断已有逻辑）:', error?.message || error)
+  }
   return data
+}
+
+function isTradFiSymbol(symbolInfo) {
+  if (!symbolInfo) return false
+  const contractType = String(symbolInfo.contractType || '').toUpperCase()
+  const underlyingType = String(symbolInfo.underlyingType || '').toUpperCase()
+  const subTypes = Array.isArray(symbolInfo.underlyingSubType)
+    ? symbolInfo.underlyingSubType.map(item => String(item).toUpperCase())
+    : [String(symbolInfo.underlyingSubType || '').toUpperCase()]
+  return contractType.includes('TRADFI')
+    || underlyingType === 'EQUITY'
+    || underlyingType === 'COMMODITY'
+    || subTypes.some(item => item.includes('TRADFI') || item.includes('EQUITY') || item.includes('COMMODITY'))
+}
+
+const STABLE_BASE_ASSETS = new Set([
+  'USDT', 'USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'BUSD', 'USDE', 'USD1', 'PYUSD', 'RLUSD', 'EUR', 'EURI'
+])
+
+function isStablecoinSymbol(symbolInfo, symbol) {
+  const baseAsset = String((symbolInfo && symbolInfo.baseAsset) || '').toUpperCase()
+  const fromSymbol = String(symbol || '').toUpperCase().replace(/USDT$/, '')
+  const base = baseAsset || fromSymbol
+  return STABLE_BASE_ASSETS.has(base)
+}
+
+function getAverageQuoteVolume(klinesAdd20, days = 30) {
+  const rows = Array.isArray(klinesAdd20) ? klinesAdd20.slice(-days) : []
+  if (!rows.length) return 0
+  let total = 0
+  let count = 0
+  for (const row of rows) {
+    // klinesInit 的 volume 字段来自币安 K 线第 7 列 = quoteAssetVolume（USDT 计价成交额）
+    const value = Number(row && row.volume)
+    if (Number.isFinite(value) && value > 0) {
+      total += value
+      count += 1
+    }
+  }
+  return count ? total / count : 0
+}
+
+/**
+ * 纯函数：按 P0 默认规则过滤候选品种。
+ * - 可配置剔除 TradFi（contractType=TRADIFI_PERPETUAL 等）
+ * - 上市天数 < minListingDays 排除
+ * - 30 日平均日成交额 < minQuoteVolume30d 排除
+ * - 按 30 日成交额降序，最多保留 maxSymbols 个
+ * 注意：只影响新开/加仓候选；已有持仓的止损/平仓照常由生命周期逻辑管理。
+ */
+function filterUniverse(data, allExchange = [], params = {}) {
+  const infoBySymbol = new Map((allExchange || []).map(item => [item.symbol, item]))
+  const now = Date.now()
+  const minListingDays = Math.max(0, Number(params.universe_min_listing_days) || 0)
+  const minQuoteVolume30d = Math.max(0, Number(params.universe_min_quote_volume_30d) || 0)
+  const maxSymbols = Math.max(1, Math.floor(Number(params.universe_max_symbols) || 0))
+  const excludeTradFi = params.universe_exclude_tradfi !== false
+  const stats = {
+    total: data.length,
+    droppedTradFi: 0,
+    droppedStablecoin: 0,
+    droppedListing: 0,
+    droppedLiquidity: 0,
+    selected: 0,
+    beforeRanking: 0
+  }
+  const eligible = []
+  for (const item of data) {
+    const info = infoBySymbol.get(item.symbol)
+    if (excludeTradFi && isTradFiSymbol(info)) {
+      stats.droppedTradFi += 1
+      continue
+    }
+    if (params.universe_exclude_stablecoins !== false && isStablecoinSymbol(info, item.symbol)) {
+      stats.droppedStablecoin += 1
+      continue
+    }
+    const onboardDate = Number(info && info.onboardDate)
+    if (minListingDays > 0 && Number.isFinite(onboardDate) && onboardDate > 0) {
+      const ageDays = (now - onboardDate) / 86400000
+      if (ageDays < minListingDays) {
+        stats.droppedListing += 1
+        continue
+      }
+    }
+    const avgQuoteVolume = getAverageQuoteVolume(item.klinesAdd20, 30)
+    if (minQuoteVolume30d > 0 && avgQuoteVolume < minQuoteVolume30d) {
+      stats.droppedLiquidity += 1
+      continue
+    }
+    eligible.push({ item, avgQuoteVolume })
+  }
+  stats.beforeRanking = eligible.length
+  eligible.sort((a, b) => b.avgQuoteVolume - a.avgQuoteVolume)
+  const selected = eligible.slice(0, maxSymbols)
+  stats.selected = selected.length
+  stats.maxSymbols = maxSymbols
+  stats.minQuoteVolume30d = minQuoteVolume30d
+  stats.minListingDays = minListingDays
+  stats.excludeTradFi = excludeTradFi
+  stats.topSymbols = selected.slice(0, 10).map(x => x.item.symbol)
+  return { data: selected.map(x => x.item), meta: stats }
 }
 
 // 方向必须由信号本身决定：候选集已经过 signal() 过滤，非多即空。
@@ -715,4 +836,8 @@ module.exports = {
   resolveSignalDirection,
   waitForDailyRollover,
   getLastClosedCloseTime,
+  filterUniverse,
+  isTradFiSymbol,
+  isStablecoinSymbol,
+  getAverageQuoteVolume
 }

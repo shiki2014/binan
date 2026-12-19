@@ -19,6 +19,7 @@ const {
 const { getExchangeSymbolsSync } = require('./runtimeDataService')
 const { getTradingParameters } = require('./tradingParameterService')
 const { getTodaySubmittedNotional } = require('./tradeJournalService')
+const { getSettings } = require('./systemSettingsService')
 
 const ACTION_CLOSE = 'close'
 const ACTION_ADD = 'add'
@@ -241,6 +242,31 @@ async function executePositionAction({ action, symbol, positionSide, quantity, p
     const error = new Error('执行仓位操作必须显式确认（confirm=true）')
     error.preview = preview
     throw error
+  }
+
+  // P0：paper 模式手工操作不得真下单（此前手工平仓/加仓会绕过 TRADING_MODE 直接发交易所）。
+  // 平仓在 live 下即使 emergency_stop 也允许（降风险）；加仓必须 trading_enabled 且未停机。
+  const tradingMode = String(process.env.TRADING_MODE || 'paper').toLowerCase()
+  if (tradingMode !== 'live') {
+    return {
+      dryRun: false,
+      executed: false,
+      simulated: true,
+      preview,
+      message: '当前为 paper 模式：手工操作仅模拟，未向交易所发送任何订单；真实执行需切换 TRADING_MODE=live 并确认'
+    }
+  }
+  if (preview.action === ACTION_ADD) {
+    const settings = await getSettings().catch(error => {
+      global.errorLogger('手工加仓读取系统配置失败，已拒绝:', error?.message || error)
+      return null
+    })
+    if (!settings) throw new Error('读取系统配置失败，已拒绝手工加仓')
+    if (settings.trading_enabled === false) throw new Error('交易已禁用，拒绝手工加仓')
+    if (settings.emergency_stop_enabled) throw new Error('紧急停机已启用，拒绝手工加仓')
+    if (settings.live_trade_confirm_required !== false && process.env.LIVE_TRADING_CONFIRMED !== '1') {
+      throw new Error('实盘确认未完成，拒绝手工加仓（需 LIVE_TRADING_CONFIRMED=1）')
+    }
   }
 
   const clientOrderId = buildClientOrderId(preview.action, symbol)

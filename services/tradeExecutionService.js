@@ -1,9 +1,19 @@
-const { contractOrder, getAccountData } = require('./binanceContractService')
+const {
+  contractOrder,
+  getAccountData,
+  getOpenOrders,
+  getOpenAlgoOrders
+} = require('./binanceContractService')
 const { getTradingParameters } = require('./tradingParameterService')
 const { getSettings } = require('./systemSettingsService')
 const { getTodaySubmittedNotional } = require('./tradeJournalService')
 const { getPreparingOrders, getAllExchangeInfo } = require('./strategyEngineService')
 const { getOpenPositions, getEquityAmount } = require('./positionStateService')
+const {
+  resolveRiskConfig,
+  computePortfolioRisk,
+  computeAllowedQuantity
+} = require('./riskBudgetService')
 
 const TRADING_MODE = String(process.env.TRADING_MODE || 'paper').toLowerCase()
 const MIN_ORDER_NOTIONAL_BUFFER_RATIO = Number(process.env.MIN_ORDER_NOTIONAL_BUFFER_RATIO || 1.05)
@@ -41,27 +51,62 @@ async function executeScheduledOrders() {
       max_position_notional_limit: Number(process.env.MAX_POSITION_NOTIONAL_LIMIT || 1000)
     }
   })
+
+  // P0：严格判断，只有经 normalizeParameters 的 true 才启用新风险预算；
+  // 旧测试/显式回退（risk_budget_enabled 缺失或 false）走原有路径。
+  const riskMode = tradingParameters.risk_budget_enabled === true
+  const riskConfig = riskMode ? resolveRiskConfig(tradingParameters) : null
+  const actualEquity = Number(equityAmount && equityAmount.equity) || Number(accountData.totalMarginBalance) || 0
+  const riskPerTrade = Number(equityAmount && equityAmount.riskPerTrade)
+
+  if (riskMode) {
+    if (!(actualEquity > 0)) {
+      global.errorLogger('风险预算模式：账户权益无效，跳过本轮下单')
+      return []
+    }
+    if (!(riskPerTrade > 0) || (equityAmount && equityAmount.riskState === 'stopped')) {
+      global.logger.warn('风险预算：回撤达到停止阈值或单笔风险为 0，本暂停新开/加仓', {
+        riskState: equityAmount && equityAmount.riskState,
+        drawdown: equityAmount && equityAmount.drawdown,
+        riskPerTrade
+      })
+      return []
+    }
+  }
+
   const minOrderNotional = Number(tradingParameters.min_order_notional)
-  const validMinOrderNotional = Number.isFinite(minOrderNotional) && minOrderNotional > 0 ? minOrderNotional : 5
+  const baseMinOrderNotional = Number.isFinite(minOrderNotional) && minOrderNotional > 0 ? minOrderNotional : 5
+  // 风险模式下用 P0 的 $50 最小名义（避免再次碎成 $5–20 的小单）；显式关闭 risk_budget 时沿用旧值。
+  const validMinOrderNotional = riskMode
+    ? Math.max(baseMinOrderNotional, riskConfig.riskMinOrderNotional)
+    : baseMinOrderNotional
   const maxAddOrderRatio = Number(tradingParameters.max_add_order_ratio)
   const validMaxAddOrderRatio = Number.isFinite(maxAddOrderRatio) && maxAddOrderRatio >= 0 && maxAddOrderRatio <= 1
     ? maxAddOrderRatio
     : 1
-  const singleOrderNotionalLimit = Number(tradingParameters.single_order_notional_limit)
-  const validSingleOrderNotionalLimit = Number.isFinite(singleOrderNotionalLimit) && singleOrderNotionalLimit > 0
-    ? singleOrderNotionalLimit
-    : 200
-  const dailyOrderNotionalLimit = Number(tradingParameters.daily_order_notional_limit)
-  const validDailyOrderNotionalLimit = Number.isFinite(dailyOrderNotionalLimit) && dailyOrderNotionalLimit > 0
-    ? dailyOrderNotionalLimit
-    : 2000
-  const maxPositionNotionalLimit = Number(tradingParameters.max_position_notional_limit)
-  const validMaxPositionNotionalLimit = Number.isFinite(maxPositionNotionalLimit) && maxPositionNotionalLimit > 0
-    ? maxPositionNotionalLimit
-    : 1000
+
+  // 兼容旧路径的固定名义上限；风险模式下改用“权益百分比”动态上限。
+  const legacySingleLimitRaw = Number(tradingParameters.single_order_notional_limit)
+  const validLegacySingleLimit = Number.isFinite(legacySingleLimitRaw) && legacySingleLimitRaw > 0 ? legacySingleLimitRaw : 200
+  const legacyDailyLimitRaw = Number(tradingParameters.daily_order_notional_limit)
+  const validLegacyDailyLimit = Number.isFinite(legacyDailyLimitRaw) && legacyDailyLimitRaw > 0 ? legacyDailyLimitRaw : 2000
+  const legacyMaxPositionRaw = Number(tradingParameters.max_position_notional_limit)
+  const validLegacyMaxPositionLimit = Number.isFinite(legacyMaxPositionRaw) && legacyMaxPositionRaw > 0 ? legacyMaxPositionRaw : 1000
+
+  const singleOrderNotionalLimit = riskMode
+    ? actualEquity * riskConfig.maxSingleOrderNotionalPct
+    : validLegacySingleLimit
+  const dailyOrderNotionalLimit = riskMode
+    ? actualEquity * riskConfig.maxDailyOrderNotionalPct
+    : validLegacyDailyLimit
+  const maxPositionNotionalLimit = riskMode
+    ? actualEquity * riskConfig.maxGrossLeverage
+    : validLegacyMaxPositionLimit
+
   const validMinOrderNotionalBufferRatio = Number.isFinite(MIN_ORDER_NOTIONAL_BUFFER_RATIO) && MIN_ORDER_NOTIONAL_BUFFER_RATIO >= 1
     ? MIN_ORDER_NOTIONAL_BUFFER_RATIO
     : 1.05
+
   let submittedTodayNotional = await getTodaySubmittedNotional().catch(error => {
     global.errorLogger('读取当日下单名义价值失败，使用 0 继续', error)
     return 0
@@ -70,8 +115,69 @@ async function executeScheduledOrders() {
     return sum + Math.abs(Number(item.notional || 0))
   }, 0)
 
+  // ---------- P0 组合风险快照（持仓数 / heat / gross / 每品种名义）----------
+  let riskState = null
+  if (riskMode) {
+    let orders = []
+    try {
+      const results = await Promise.all([
+        typeof getOpenAlgoOrders === 'function' ? getOpenAlgoOrders() : Promise.resolve([]),
+        typeof getOpenOrders === 'function' ? getOpenOrders() : Promise.resolve([])
+      ])
+      orders = [].concat(results[0] || [], results[1] || [])
+    } catch (error) {
+      global.errorLogger('风险预算：读取挂单失败，按无止损保守估算 heat', error?.message || error)
+    }
+    const snapshot = computePortfolioRisk({
+      positions,
+      orders,
+      equity: actualEquity,
+      params: tradingParameters
+    })
+    riskState = {
+      openPositions: snapshot.openPositions,
+      openSymbols: new Set(positions.map(p => String(p.symbol))),
+      symbolNotional: snapshot.perSymbolNotional || {},
+      grossNotional: snapshot.grossNotional,
+      heat: snapshot.heat,
+      riskPerTrade: Number(equityAmount.riskPerTrade) || riskPerTrade,
+      maxOpenPositions: riskConfig.maxOpenPositions,
+      maxHeat: actualEquity * riskConfig.maxPortfolioHeatPct,
+      maxGrossNotional: actualEquity * riskConfig.maxGrossLeverage,
+      maxSingleOrderNotional: actualEquity * riskConfig.maxSingleOrderNotionalPct,
+      maxSymbolNotional: actualEquity * riskConfig.maxSymbolNotionalPct,
+      maxDailyNotional: actualEquity * riskConfig.maxDailyOrderNotionalPct,
+      missingStops: snapshot.missingStops,
+      stopCoverageRatio: snapshot.stopCoverageRatio
+    }
+    global.logger.info('风险预算：本轮组合快照', {
+      equity: Number(actualEquity.toFixed(2)),
+      peak: Number((Number(equityAmount.peak) || actualEquity).toFixed(2)),
+      drawdown: equityAmount.drawdown,
+      riskState: equityAmount.riskState,
+      riskPerTrade: Number((riskState.riskPerTrade || 0).toFixed(2)),
+      openPositions: riskState.openPositions,
+      maxOpenPositions: riskState.maxOpenPositions,
+      grossNotional: Number(riskState.grossNotional.toFixed(2)),
+      heat: Number(riskState.heat.toFixed(2)),
+      heatPct: actualEquity > 0 ? Number((riskState.heat / actualEquity * 100).toFixed(2)) : null,
+      maxHeat: Number(riskState.maxHeat.toFixed(2)),
+      maxGrossNotional: Number(riskState.maxGrossNotional.toFixed(2)),
+      stopCoverageRatio: riskState.stopCoverageRatio,
+      missingStops: riskState.missingStops.slice(0, 10)
+    })
+    if (riskState.missingStops.length > 0) {
+      global.errorLogger('风险预算：存在缺少保护性止损的持仓，heat 使用保守估算；请运行止损巡检', {
+        missingStops: riskState.missingStops
+      })
+    }
+  }
+
   const tradingExchangeNum = allExchange.filter(symbol => symbol.status === 'TRADING').length
-  const orderNumber = parseInt(tradingExchangeNum / 24 * (1 - Number(equityAmount.withdrawalAmplitude)))
+  const baseOrderNumber = parseInt(tradingExchangeNum / 24 * (1 - Number(equityAmount.withdrawalAmplitude)))
+  const orderNumber = riskMode
+    ? Math.max(1, Math.min(Number.isFinite(baseOrderNumber) ? baseOrderNumber : 1, riskConfig.maxOpenPositions))
+    : baseOrderNumber
   const orderList = await getPreparingOrders(equityAmount.num, positions, allExchange, orderNumber)
   if (orderList.length === 0) {
     global.logger.info('没有符合条件的标的')
@@ -87,15 +193,18 @@ async function executeScheduledOrders() {
   }
   let addCount = 0
   global.logger.info('交易参数', {
+    mode: riskMode ? 'risk_budget' : 'legacy',
     minOrderNotional: validMinOrderNotional,
     minOrderNotionalBufferRatio: validMinOrderNotionalBufferRatio,
     maxAddOrderRatio: validMaxAddOrderRatio,
     maxAddOrderNumber,
-    singleOrderNotionalLimit: validSingleOrderNotionalLimit,
-    dailyOrderNotionalLimit: validDailyOrderNotionalLimit,
-    maxPositionNotionalLimit: validMaxPositionNotionalLimit,
-    submittedTodayNotional,
-    projectedPositionNotional
+    singleOrderNotionalLimit: Number(singleOrderNotionalLimit.toFixed(2)),
+    dailyOrderNotionalLimit: Number(dailyOrderNotionalLimit.toFixed(2)),
+    maxPositionNotionalLimit: Number(maxPositionNotionalLimit.toFixed(2)),
+    submittedTodayNotional: Number(submittedTodayNotional.toFixed(2)),
+    projectedPositionNotional: Number(projectedPositionNotional.toFixed(2)),
+    grossCap: riskMode ? Number(riskState.maxGrossNotional.toFixed(2)) : null,
+    maxSymbolNotional: riskMode ? Number(riskState.maxSymbolNotional.toFixed(2)) : null
   })
   global.logger.info('开始下单', orderList.map(item => item.symbol).join(', '))
 
@@ -210,16 +319,130 @@ async function executeScheduledOrders() {
     return false // 网络/超时：执行状态未知，保守保留额度占用
   }
 
+  function estimateRiskForOrder(quantity, referencePrice, stopPrice) {
+    const riskPerUnit = Math.abs(Number(referencePrice) - Number(stopPrice))
+    if (!Number.isFinite(riskPerUnit) || riskPerUnit <= 0) return 0
+    return Number(quantity) * riskPerUnit
+  }
+
+  function reserveRisk(item, orderNotional, riskAmount, isNewPosition) {
+    if (!riskMode) return
+    riskState.heat += riskAmount
+    riskState.grossNotional += orderNotional
+    riskState.symbolNotional[item.symbol] = (riskState.symbolNotional[item.symbol] || 0) + orderNotional
+    if (isNewPosition) {
+      riskState.openPositions += 1
+      riskState.openSymbols.add(item.symbol)
+    }
+  }
+
+  function releaseRisk(item, orderNotional, riskAmount, isNewPosition) {
+    if (!riskMode) return
+    riskState.heat = Math.max(0, riskState.heat - riskAmount)
+    riskState.grossNotional = Math.max(0, riskState.grossNotional - orderNotional)
+    const next = Math.max(0, (riskState.symbolNotional[item.symbol] || 0) - orderNotional)
+    if (next > 0) riskState.symbolNotional[item.symbol] = next
+    else delete riskState.symbolNotional[item.symbol]
+    if (isNewPosition) {
+      riskState.openPositions = Math.max(0, riskState.openPositions - 1)
+      riskState.openSymbols.delete(item.symbol)
+    }
+  }
+
   async function setOrder(item, ratio) {
     try {
-      const quantity = getQuantity(item, ratio)
       const referencePrice = getReferencePrice(item)
-      const orderNotional = Number(quantity) * referencePrice
+      if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
+        global.errorLogger(item.symbol, '价格异常，跳过下单')
+        return false
+      }
+      const stopPrice = Number(item.stopPrice)
+      if (!Number.isFinite(stopPrice) || stopPrice <= 0) {
+        global.logger.warn(item.symbol, '止损价非法，跳过下单')
+        return false
+      }
+
+      let quantity = getQuantity(item, ratio)
       const requiredMinNotional = getRequiredMinNotional(item)
       if (quantity === 0) {
         global.logger.info(item.symbol, '数量为0不再下单')
         return false
       }
+
+      const isNewPosition = Boolean(item.isOne)
+      let riskAmount = estimateRiskForOrder(quantity, referencePrice, stopPrice)
+
+      // ===== P0：组合级限额与缩量 =====
+      if (riskMode) {
+        if (riskState.openPositions >= riskState.maxOpenPositions) {
+          // 超出最大持仓数时，新开仓与加仓都停止：先把 32–57 个碎片仓降到 10–15 个，再恢复新增风险。
+          global.logger.warn(item.symbol, '风险预算：达到最大持仓数，跳过新开仓/加仓', {
+            openPositions: riskState.openPositions,
+            maxOpenPositions: riskState.maxOpenPositions
+          })
+          return false
+        }
+        const remainingHeat = Math.max(0, riskState.maxHeat - riskState.heat)
+        const remainingGross = Math.max(0, riskState.maxGrossNotional - riskState.grossNotional)
+        const symbolExisting = Number(riskState.symbolNotional[item.symbol] || 0)
+        const remainingSymbol = Math.max(0, riskState.maxSymbolNotional - symbolExisting)
+        const remainingSingle = Math.max(0, riskState.maxSingleOrderNotional)
+        const remainingDaily = Math.max(0, riskState.maxDailyNotional - submittedTodayNotional)
+        const maxRiskAmount = Math.min(riskState.riskPerTrade, remainingHeat)
+        const maxNotionalAmount = Math.min(remainingSingle, remainingGross, remainingSymbol, remainingDaily)
+        if (!(maxRiskAmount > 1e-9) || !(maxNotionalAmount > 0)) {
+          global.logger.warn(item.symbol, '风险预算：剩余 heat/名义额度不足，跳过', {
+            remainingHeat: Number(remainingHeat.toFixed(4)),
+            remainingGross: Number(remainingGross.toFixed(2)),
+            remainingSymbol: Number(remainingSymbol.toFixed(2)),
+            remainingDaily: Number(remainingDaily.toFixed(2))
+          })
+          return false
+        }
+        const allowed = computeAllowedQuantity({
+          quantity,
+          price: referencePrice,
+          stopPrice,
+          caps: { maxRiskAmount, maxNotionalAmount }
+        })
+        if (!allowed.ok) {
+          global.logger.warn(item.symbol, '风险预算：数量裁剪后为 0，跳过', { binding: allowed.binding })
+          return false
+        }
+        if (allowed.scaled) {
+          let stepSize = parseFloat(item.stepSize)
+          if (!Number.isFinite(stepSize) || stepSize <= 0) {
+            const quantityPrecision = Number(item.quantityPrecision || 3)
+            stepSize = 1 / Math.pow(10, quantityPrecision)
+          }
+          const scaledQty = getNum(alignQuantityByStep(allowed.quantity, stepSize), parseFloat(item.quantity))
+          global.logger.info(item.symbol, '风险预算：按组合限额缩量', {
+            requestedQuantity: quantity,
+            allowedQuantity: allowed.quantity,
+            scaledQuantity: scaledQty,
+            binding: allowed.binding,
+            maxRiskAmount: Number(maxRiskAmount.toFixed(4)),
+            maxNotionalAmount: Number(maxNotionalAmount.toFixed(2))
+          })
+          quantity = scaledQty
+          riskAmount = estimateRiskForOrder(quantity, referencePrice, stopPrice)
+        }
+        if (!(quantity > 0) || quantity * referencePrice < requiredMinNotional) {
+          global.logger.warn(item.symbol, '风险预算：缩量后低于最小名义价值，跳过', {
+            quantity,
+            notional: Number((quantity * referencePrice).toFixed(4)),
+            requiredMinNotional
+          })
+          return false
+        }
+        // 再次核对：取整后的风险/名义不得越界
+        if (riskAmount > maxRiskAmount + 1e-6 || quantity * referencePrice > maxNotionalAmount + 1e-6) {
+          global.logger.warn(item.symbol, '风险预算：取整后仍超限，跳过', { riskAmount, maxRiskAmount, notional: quantity * referencePrice, maxNotionalAmount })
+          return false
+        }
+      }
+
+      const orderNotional = quantity * referencePrice
       if (!Number.isFinite(orderNotional) || orderNotional <= 0) {
         global.logger.warn(item.symbol, '名义价值异常，跳过下单', {
           quantity,
@@ -238,28 +461,31 @@ async function executeScheduledOrders() {
         })
         return false
       }
-      if (orderNotional > validSingleOrderNotionalLimit) {
-        global.logger.warn(item.symbol, `超过单笔名义价值上限(${validSingleOrderNotionalLimit})，跳过`, { orderNotional })
-        return false
-      }
-      if ((submittedTodayNotional + orderNotional) > validDailyOrderNotionalLimit) {
-        global.logger.warn(item.symbol, `超过当日名义价值上限(${validDailyOrderNotionalLimit})，跳过`, {
-          submittedTodayNotional,
-          orderNotional
-        })
-        return false
-      }
-      if ((projectedPositionNotional + orderNotional) > validMaxPositionNotionalLimit) {
-        global.logger.warn(item.symbol, `超过最大持仓名义价值上限(${validMaxPositionNotionalLimit})，跳过`, {
-          projectedPositionNotional,
-          orderNotional
-        })
-        return false
+      if (!riskMode) {
+        if (orderNotional > validLegacySingleLimit) {
+          global.logger.warn(item.symbol, `超过单笔名义价值上限(${validLegacySingleLimit})，跳过`, { orderNotional })
+          return false
+        }
+        if ((submittedTodayNotional + orderNotional) > validLegacyDailyLimit) {
+          global.logger.warn(item.symbol, `超过当日名义价值上限(${validLegacyDailyLimit})，跳过`, {
+            submittedTodayNotional,
+            orderNotional
+          })
+          return false
+        }
+        if ((projectedPositionNotional + orderNotional) > validLegacyMaxPositionLimit) {
+          global.logger.warn(item.symbol, `超过最大持仓名义价值上限(${validLegacyMaxPositionLimit})，跳过`, {
+            projectedPositionNotional,
+            orderNotional
+          })
+          return false
+        }
       }
 
       // 先预占额度再发单：即使后续并发/异常，也不会因为读到同一份旧快照而突破上限
       submittedTodayNotional += orderNotional
       projectedPositionNotional += orderNotional
+      reserveRisk(item, orderNotional, riskAmount, isNewPosition)
 
       let orderResult = null
       try {
@@ -275,6 +501,7 @@ async function executeScheduledOrders() {
         if (isDefiniteNoOrder(error)) {
           submittedTodayNotional -= orderNotional
           projectedPositionNotional -= orderNotional
+          releaseRisk(item, orderNotional, riskAmount, isNewPosition)
         } else {
           global.logger.warn(item.symbol, '下单异常且执行状态未知，已保留额度占用', {
             orderNotional,
@@ -289,6 +516,7 @@ async function executeScheduledOrders() {
         // 明确未下单（趋势拦截/交易所拒单）或命中本地幂等，退回预占
         submittedTodayNotional -= orderNotional
         projectedPositionNotional -= orderNotional
+        releaseRisk(item, orderNotional, riskAmount, isNewPosition)
       }
       return Boolean(orderResult) && !duplicated
     } catch (error) {
@@ -314,8 +542,12 @@ async function executeScheduledOrders() {
   global.logger.info('下单完毕', {
     planned: orderList.length,
     placed: placedCount,
-    submittedTodayNotional,
-    projectedPositionNotional
+    submittedTodayNotional: Number(submittedTodayNotional.toFixed(2)),
+    projectedPositionNotional: Number(projectedPositionNotional.toFixed(2)),
+    riskMode,
+    riskHeat: riskMode ? Number(riskState.heat.toFixed(2)) : null,
+    riskGross: riskMode ? Number(riskState.grossNotional.toFixed(2)) : null,
+    riskOpenPositions: riskMode ? riskState.openPositions : null
   })
   return orderList
 }

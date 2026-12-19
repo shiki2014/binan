@@ -9,16 +9,24 @@ const {
 } = require('./binanceContractService')
 const { getAllExchangeInfo, getHighAndLow, klinesInit, getATR } = require('./strategyEngineService')
 const { getOpenPositions } = require('./positionStateService')
+const {
+  findProtectiveStops,
+  pickPrimaryProtectiveStop,
+  getOrderTriggerPrice,
+  isAlgoOrder
+} = require('../utils/protectiveStopUtils')
 
 async function setTakeProfit() {
   const positionList = await getOpenPositions()
   const orders1 = await getOpenOrders()
   const orders2 = await getOpenAlgoOrders()
   const orders = (orders1 || []).concat(orders2 || []).map(item => {
-    item.orderId = (item.orderId || item.algoId).toString()
-    item.stopPrice = item.stopPrice || item.triggerPrice
-    item.time = item.time || item.updateTime
-    return item
+    const normalized = { ...item }
+    normalized.orderId = (item.orderId || item.algoId || '').toString()
+    normalized.stopPrice = item.stopPrice || item.triggerPrice
+    normalized.time = item.time || item.updateTime
+    normalized._isAlgo = isAlgoOrder(item)
+    return normalized
   })
   const allExchange = await getAllExchangeInfo()
 
@@ -46,25 +54,24 @@ async function setTakeProfit() {
     return parseFloat(adjustedPrice.toFixed(precision))
   }
 
-  function getOneOrder(symbol) {
-    for (const item of orders) {
-      if (item.symbol === symbol) {
-        return item
-      }
-    }
+  // 只认本仓位的保护性止损：手工限价/止盈（TAKE_PROFIT_MARKET）不允许挤占移动止损的参照。
+  function getProtectiveOrder(symbol, positionSide) {
+    const position = { symbol, positionSide }
+    return pickPrimaryProtectiveStop(findProtectiveStops(orders, position), position)
   }
 
   const takeProfitList = []
   function signal(item) {
-    const oneOrder = getOneOrder(item.symbol)
-    if (!oneOrder || !oneOrder.stopPrice) {
+    const oneOrder = getProtectiveOrder(item.symbol, item.positionSide)
+    const currentStopPrice = getOrderTriggerPrice(oneOrder)
+    if (!oneOrder || !currentStopPrice) {
       return false
     }
     if (item.positionSide === 'SHORT') {
-      return item.highestPoint < Number(oneOrder.stopPrice)
+      return item.highestPoint < currentStopPrice
     }
     if (item.positionSide === 'LONG') {
-      return item.lowestPoint > Number(oneOrder.stopPrice)
+      return item.lowestPoint > currentStopPrice
     }
     return false
   }
@@ -105,9 +112,12 @@ async function setTakeProfit() {
   return takeProfitList
 }
 
-async function getOneRisk(symbol, entryPrice, leverage, isolatedWallet) {
+async function getOneRisk(symbol, entryPrice, leverage, isolatedWallet, positionSide) {
   const data = await getOneOpenOrders(symbol)
-  const stopPrice = data[data.length - 1]?.stopPrice
+  const position = { symbol, positionSide }
+  const stopOrder = pickPrimaryProtectiveStop(findProtectiveStops(data || [], position), position)
+  const stopPrice = getOrderTriggerPrice(stopOrder)
+  if (!stopPrice) return 0
   const ads = Math.abs(Number(entryPrice) - Number(stopPrice))
   const ratio = (ads / entryPrice) * Number(leverage)
   return Number(isolatedWallet) * ratio
@@ -120,7 +130,7 @@ async function getPositionRisk() {
   let marginAlreadyUsed = 0
   for (let i in positions) {
     unrealizedProfit += Number(positions[i].unrealizedProfit)
-    maxRisk += await getOneRisk(positions[i].symbol, positions[i].entryPrice, positions[i].leverage, positions[i].isolatedWallet)
+    maxRisk += await getOneRisk(positions[i].symbol, positions[i].entryPrice, positions[i].leverage, positions[i].isolatedWallet, positions[i].positionSide)
     marginAlreadyUsed += Number(positions[i].isolatedWallet)
   }
   console.log('已经使用的保证金', marginAlreadyUsed)
@@ -137,44 +147,82 @@ async function deleteAllInvalidOrders(isDeleteReducedOrders) {
   const orders1 = await getOpenOrders()
   const orders2 = await getOpenAlgoOrders()
   const orders = (orders1 || []).concat(orders2 || []).map(item => {
-    item.orderId = (item.orderId || item.algoId).toString()
-    item.time = item.time || item.updateTime
-    return item
+    const normalized = { ...item }
+    normalized.orderId = (item.orderId || item.algoId || '').toString()
+    normalized.time = item.time || item.updateTime
+    normalized._isAlgo = isAlgoOrder(item)
+    return normalized
   })
   const positions = await getOpenPositions()
-  const symbols = positions.map(item => item.symbol + item.positionSide)
+  const positionKeys = new Set(positions.map(item => `${item.symbol}${item.positionSide}`))
   const invalidOrders = []
+  const deleteKeys = new Set()
 
-  for (let i in symbols) {
-    const listData = orders.filter(item => (item.symbol + item.positionSide) === symbols[i]).sort((a, b) => b.time - a.time)
-    for (let i2 in listData) {
-      if (i2 !== '0') {
-        invalidOrders.push(listData[i2])
+  function queueDelete(order, reason) {
+    const id = String(order.algoId || order.orderId || '')
+    const key = `${order.symbol}:${order.positionSide || ''}:${id}`
+    if (!id || deleteKeys.has(key)) return
+    deleteKeys.add(key)
+    invalidOrders.push({ order, reason })
+  }
+
+  for (const position of positions) {
+    const key = `${position.symbol}${position.positionSide}`
+    const listData = orders.filter(item => `${item.symbol}${item.positionSide}` === key)
+    const protectiveStops = findProtectiveStops(listData, position)
+    if (protectiveStops.length > 0) {
+      // 同一仓位只保留一张最紧的保护性止损；其余重复止损才允许清理。
+      const keep = pickPrimaryProtectiveStop(protectiveStops, position)
+      for (const order of protectiveStops) {
+        if (order !== keep) queueDelete(order, 'duplicate_protective_stop')
       }
+      global.logger.info(`${position.symbol} 清理检查：保留保护性止损`, {
+        positionSide: position.positionSide,
+        stopPrice: getOrderTriggerPrice(keep),
+        protectiveCount: protectiveStops.length,
+        keptNonProtective: listData.length - protectiveStops.length
+      })
+    } else {
+      // 没有保护性止损时，绝不把手工 TP / 限价单当作“旧单”删除；
+      // 缺口由 stopAuditService 补挂并告警。
+      global.logger.warn(`${position.symbol} 清理检查：未找到保护性止损，跳过该仓位挂单清理，等待止损巡检补挂`, {
+        positionSide: position.positionSide,
+        openOrderCount: listData.length
+      })
     }
   }
 
   if (isDeleteReducedOrders) {
-    for (let i in orders) {
-      const symbolKey = orders[i].symbol + orders[i].positionSide
-      if (symbols.indexOf(symbolKey) === -1) {
-        invalidOrders.push(orders[i])
+    for (const order of orders) {
+      const symbolKey = `${order.symbol}${order.positionSide}`
+      if (!positionKeys.has(symbolKey)) {
+        // 仓位已不存在：残留的止损/止盈/限价全部清掉（保持原清理语义）
+        queueDelete(order, 'orphan_order_no_position')
       }
     }
   }
 
   if (invalidOrders.length > 0) {
     global.logger.info('开始删除无效订单')
-    for (let i in invalidOrders) {
-      if (invalidOrders[i].algoId) {
-        await deleteAlgoOrder(invalidOrders[i].symbol, invalidOrders[i].algoId)
+    for (const invalid of invalidOrders) {
+      const order = invalid.order
+      if (order._isAlgo || order.algoId) {
+        await deleteAlgoOrder(order.symbol, order.algoId)
       } else {
-        await deleteOrder(invalidOrders[i].symbol, invalidOrders[i].orderId)
+        await deleteOrder(order.symbol, order.orderId)
       }
-      global.logger.info('撤销挂单完成', invalidOrders[i].symbol, invalidOrders[i].orderId, invalidOrders[i].stopPrice)
+      global.logger.info('撤销挂单完成', order.symbol, order.orderId || order.algoId, order.stopPrice || order.triggerPrice, invalid.reason)
     }
   } else {
     global.logger.info('没有需要删除的订单')
+  }
+  return {
+    deleted: invalidOrders.length,
+    deletedNames: invalidOrders.map(item => ({
+      symbol: item.order.symbol,
+      orderId: item.order.orderId || item.order.algoId,
+      reason: item.reason
+    }))
   }
 }
 

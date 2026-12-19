@@ -12,6 +12,10 @@
 const assert = require('assert')
 const path = require('path')
 
+// 本文件验证“live 确认后执行”的调用编排；paper 拦截由 p0-risk-safety.test.js 单独覆盖。
+process.env.TRADING_MODE = 'live'
+process.env.LIVE_TRADING_CONFIRMED = '1'
+
 const results = []
 function test(name, fn) {
   results.push({ name, fn })
@@ -254,6 +258,26 @@ test('缺少持仓时给出明确错误', async () => {
     buildPreview({ action: 'close', symbol: 'ETHUSDT', positionSide: 'LONG' }),
     /没有持仓|没有 LONG/
   )
+})
+
+test('paper 模式手工操作只模拟，不调用任何下单函数', async () => {
+  const previousMode = process.env.TRADING_MODE
+  process.env.TRADING_MODE = 'paper'
+  calls.close = 0
+  try {
+    const result = await executePositionAction({
+      action: 'close',
+      symbol: 'BTCUSDT',
+      positionSide: 'LONG',
+      confirm: true,
+      dryRun: false
+    })
+    assert.strictEqual(result.simulated, true)
+    assert.strictEqual(result.executed, false)
+    assert.strictEqual(calls.close, 0)
+  } finally {
+    process.env.TRADING_MODE = previousMode
+  }
 })
 
 ;(async () => {

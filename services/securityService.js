@@ -24,7 +24,24 @@ const CRITICAL_TRADING_PARAMETER_KEYS = [
   'trend_filter_slope_lookback',
   'trend_filter_deadband_pct',
   'trend_filter_neutral_policy',
-  'trend_filter_fail_mode'
+  'trend_filter_fail_mode',
+  'risk_budget_enabled',
+  'risk_min_order_notional',
+  'risk_per_trade_pct',
+  'max_open_positions',
+  'max_portfolio_heat_pct',
+  'max_gross_leverage',
+  'max_single_order_notional_pct',
+  'max_symbol_notional_pct',
+  'max_daily_order_notional_pct',
+  'drawdown_half_at_pct',
+  'drawdown_stop_at_pct',
+  'universe_filter_enabled',
+  'universe_exclude_tradfi',
+  'universe_exclude_stablecoins',
+  'universe_min_listing_days',
+  'universe_min_quote_volume_30d',
+  'universe_max_symbols'
 ]
 
 function normalizeIp(ip) {

@@ -6,6 +6,7 @@ const { initDatabase } = require('./core/database')
 const { startSystemMonitor } = require('./services/systemMonitorService')
 const { startReconciliationMonitor } = require('./services/reconciliationService')
 const { startDataRetentionMonitor } = require('./services/dataRetentionService')
+const { startStopAuditMonitor } = require('./services/stopAuditService')
 const { writeSystemLogFromArgs } = require('./services/systemLogService')
 const { isIpAllowed, createApiRateLimitMiddleware } = require('./services/securityService')
 const { syncServerTime } = require('./axiosInstance/axiosInstance')
@@ -146,6 +147,7 @@ async function bootstrap() {
     startDataRetentionMonitor().catch(error => {
       global.errorLogger('启动数据清理任务失败:', error)
     })
+    startStopAuditMonitor()
     global.logger.info('数据库初始化完成')
   } catch (error) {
     global.errorLogger('数据库或监控初始化失败，系统继续启动:', error)

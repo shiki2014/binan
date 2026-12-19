@@ -11,6 +11,7 @@ const {
   setRuntimeState,
   getRuntimeStateSync
 } = require('./runtimeDataService')
+const { reconcileEquityPeak } = require('./riskBudgetService')
 
 // 线上机器为 2 核 / 1GB，默认并发不宜过高；可用 INDICATOR_FETCH_CONCURRENCY 调整
 const DEFAULT_INDICATOR_FETCH_CONCURRENCY = 4
@@ -158,13 +159,20 @@ async function setUpdateEquity() {
     global.errorLogger('账号历史最大权益更新失败: 账户信息为空')
     return false
   }
-  const equity = Number(res.totalMarginBalance)
-  let data = getRuntimeStateSync(STATE_KEYS.EQUITY_PEAK, { equity: 0 })
-  if (equity > Number(data.equity || 0)) {
-    data = { equity }
+  const equity = Number(res.totalMarginBalance || 0) || (Number(res.totalWalletBalance || 0) + Number(res.totalUnrealizedProfit || 0))
+  const oldState = getRuntimeStateSync(STATE_KEYS.EQUITY_PEAK, { equity: 0 })
+  const overrideRaw = Number(process.env.EQUITY_PEAK_OVERRIDE || 0)
+  const overridePeak = Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : 0
+  const reconciled = reconcileEquityPeak(oldState, equity, { overridePeak })
+  if (reconciled.changed) {
+    await setRuntimeState(STATE_KEYS.EQUITY_PEAK, reconciled.state)
+    global.logger.warn('账号历史最大权益已校准', {
+      oldPeak: Number(oldState && oldState.equity) || 0,
+      newPeak: reconciled.state.equity,
+      reason: reconciled.reason
+    })
   }
-  await setRuntimeState(STATE_KEYS.EQUITY_PEAK, data)
-  global.logger.info('账号历史最大权益更新成功')
+  global.logger.info('账号历史最大权益更新成功', { equity, peak: reconciled.state.equity })
   return true
 }
 

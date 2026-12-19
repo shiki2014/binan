@@ -215,8 +215,9 @@ async function completeOrderIntent(intentId, {
   )
 }
 
-async function getTodaySubmittedNotional(statusList = ['pending', 'success', 'simulated']) {
-  const statuses = Array.isArray(statusList) && statusList.length ? statusList : ['pending', 'success', 'simulated']
+// unknown = 下单请求超时/5xx、反查未确认；额度必须继续占用，不能当作未下单释放。
+async function getTodaySubmittedNotional(statusList = ['pending', 'success', 'simulated', 'unknown']) {
+  const statuses = Array.isArray(statusList) && statusList.length ? statusList : ['pending', 'success', 'simulated', 'unknown']
   const placeholders = statuses.map(() => '?').join(', ')
   const row = await get(
     `

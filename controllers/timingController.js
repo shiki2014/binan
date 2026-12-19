@@ -12,6 +12,7 @@ const {
   getRuntimeStateSync,
   getSymbolListSync
 } = require('../services/runtimeDataService')
+const { reconcileEquityPeak } = require('../services/riskBudgetService')
 const { updateAllExchangeInfo, updateAllATR } = require('../services/marketCacheService')
 const { executeScheduledOrders } = require('../services/tradeExecutionService')
 const { setTakeProfit, deleteAllInvalidOrders } = require('../services/positionLifecycleService')
@@ -69,11 +70,21 @@ async function updateTime() {
 }
 
 async function initData() {
-  if (!getRuntimeStateSync(STATE_KEYS.EQUITY_PEAK, null)) {
+  const peakState = getRuntimeStateSync(STATE_KEYS.EQUITY_PEAK, null)
+  const needsReconcile = !peakState || peakState.importedFromLegacy === true || !(Number(peakState.equity) > 0)
+  if (needsReconcile) {
     const res = await getAccountData()
     if (res) {
-      const equity = Number(res.totalMarginBalance || 0)
-      await setRuntimeState(STATE_KEYS.EQUITY_PEAK, { equity })
+      const equity = Number(res.totalMarginBalance || 0) || (Number(res.totalWalletBalance || 0) + Number(res.totalUnrealizedProfit || 0))
+      const overrideRaw = Number(process.env.EQUITY_PEAK_OVERRIDE || 0)
+      const overridePeak = Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : 0
+      const reconciled = reconcileEquityPeak(peakState, equity, { overridePeak })
+      await setRuntimeState(STATE_KEYS.EQUITY_PEAK, reconciled.state)
+      global.logger.warn('初始化权益峰值已按真实权益校准', {
+        oldPeak: Number(peakState && peakState.equity) || 0,
+        newPeak: reconciled.state.equity,
+        reason: reconciled.reason
+      })
     } else {
       global.errorLogger('初始化历史权益峰值失败: 账户信息为空')
     }

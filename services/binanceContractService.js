@@ -304,6 +304,54 @@ function validateStopPrice(triggerPrice, latestPrice, side, options = {}) {
 }
 
 // 合约下单带止损
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+// 下单请求没有拿到明确响应（超时/断网/5xx）时，订单可能已经进入交易所。
+// 必须按 clientOrderId 反查，不能把它当成“确定未下单”退回额度。
+function isAmbiguousOrderError(error) {
+  if (!error) return false
+  if (error.code === 'ORDER_STATUS_UNKNOWN') return true
+  if (!error.response) return true
+  const status = Number(error.response.status)
+  if (Number.isFinite(status) && status >= 500) return true
+  return false
+}
+
+function isOrderDefinitelyNotFilled(order) {
+  if (!order || typeof order !== 'object') return false
+  const status = String(order.status || '').toUpperCase()
+  const executedQty = Number(order.executedQty || 0)
+  return ['CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED'].includes(status) && (!Number.isFinite(executedQty) || executedQty <= 0)
+}
+
+async function lookupOrderByClientIdWithRetry(symbol, clientOrderId) {
+  const attempts = Math.max(1, Math.min(5, Number(process.env.ORDER_STATUS_LOOKUP_ATTEMPTS || 3)))
+  const delayMs = Math.max(10, Math.min(5000, Number(process.env.ORDER_STATUS_LOOKUP_DELAY_MS || 500)))
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const order = await getOrderByClientId(symbol, clientOrderId)
+      if (order && typeof order === 'object' && Object.keys(order).length > 0) {
+        return order
+      }
+    } catch (error) {
+      const code = getErrorCode(error)
+      if (code !== -2013) {
+        global.logger && global.logger.warn('按 clientOrderId 反查订单失败', {
+          symbol,
+          clientOrderId,
+          attempt,
+          code: Number.isFinite(code) ? code : null,
+          reason: error?.response?.data?.msg || error?.message || String(error)
+        })
+      }
+    }
+    if (attempt < attempts) await sleep(delayMs)
+  }
+  return null
+}
+
 async function contractOrder({ symbol, positionSide, quantity, stopPrice, leverage, notional }) {
   const side = positionSide == 'LONG' ? 'BUY' : 'SELL'
   const trendFilterResult = await shouldAllowOrderByTrend({ symbol, positionSide, side })
@@ -437,6 +485,7 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
   }
   let orderError = null
   let res = null
+  let unknownOrderError = null
   try {
     let marginTypeResData = await getPositionRisk(symbol)
     if (!Array.isArray(marginTypeResData) || !marginTypeResData.length) {
@@ -528,19 +577,110 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
       }
     }
 
+    // 超时/5xx/网络错误：订单状态未知。先按 clientOrderId 反查确认，反查不到也不能标记 failed。
+    if (!res && isAmbiguousOrderError(orderError)) {
+      global.errorLogger('下单请求异常且无明确响应，按 clientOrderId 反查订单状态:', {
+        symbol,
+        positionSide,
+        clientOrderId,
+        code: getErrorCode(orderError),
+        reason: orderError?.message || String(orderError)
+      })
+      const recovered = await lookupOrderByClientIdWithRetry(symbol, clientOrderId)
+      if (recovered) {
+        const definitelyNotFilled = isOrderDefinitelyNotFilled(recovered)
+        if (definitelyNotFilled) {
+          orderError = new Error(`订单已明确未成交（${recovered.status || 'UNKNOWN'}）`)
+          orderError.response = { status: 400, data: { code: -2013, msg: orderError.message } }
+          global.logger.warn('下单请求异常后反查确认订单未成交', {
+            symbol,
+            clientOrderId,
+            status: recovered.status,
+            executedQty: recovered.executedQty
+          })
+        } else {
+          res = { data: recovered }
+          orderError = null
+          global.logger.warn('下单请求异常后已反查确认订单存在，继续核对/止损', {
+            symbol,
+            clientOrderId,
+            orderId: recovered.orderId || null,
+            status: recovered.status || null,
+            executedQty: recovered.executedQty || null
+          })
+        }
+      } else {
+        unknownOrderError = new Error('下单状态未知：请求超时/5xx，按 clientOrderId 反查未确认；已保留额度并标记 unknown，请人工核对')
+        unknownOrderError.code = 'ORDER_STATUS_UNKNOWN'
+        unknownOrderError.cause = orderError
+        global.errorLogger(unknownOrderError.message, {
+          symbol,
+          positionSide,
+          quantity,
+          clientOrderId,
+          idempotencyKey
+        })
+      }
+    }
+
     if (res) {
       global.logger.info('下单成功', { symbol, quantity, stopPrice, clientOrderId })
       // 只替换与本仓位冲突的条件单，失败时回滚；不再整对清空全部条件单。
       // 单独 try/catch：止损环节的任何异常都不能把“已成交”的意图改写成 failed
       try {
-        const stopResult = await setStopPrice(symbol, positionSide, stopPrice)
-        if (!stopResult || !stopResult.ok) {
-          global.errorLogger('下单成功但止损挂单未完成，请立即人工处理:', {
-            symbol,
-            positionSide,
-            stopPrice,
-            detail: stopResult
-          })
+        let stopResult = await setStopPrice(symbol, positionSide, stopPrice)
+        if ((!stopResult || !stopResult.ok) && stopResult?.skipped && stopResult.reason === 'NO_POSITION') {
+          global.logger.info(`${symbol} 下单后已无持仓，无需补挂止损`, { positionSide })
+        } else if (!stopResult || !stopResult.ok) {
+          // 1) 若原止损价已被价格穿越/非法：用当前价 ± 保护性缓冲重新计算一个可挂的止损；
+          // 2) 其它失败：短暂等待后原价重试一次（setStopPrice 内部会处理 -4130/-2021/回滚）。
+          let retryResult = null
+          const fallbackPct = Number(process.env.STOP_FAILURE_FALLBACK_PCT || 0.01)
+          if (stopResult?.skipped && ['STOP_ON_WRONG_SIDE', 'INVALID_STOP_PRICE', 'LATEST_PRICE_UNAVAILABLE'].includes(stopResult.reason)) {
+            try {
+              const latest = await getLatestPrice(symbol)
+              const fallbackStop = side === 'BUY' ? latest * (1 - fallbackPct) : latest * (1 + fallbackPct)
+              global.errorLogger(`${symbol} 初始止损未通过校验(${stopResult.reason})，改用保护性回退止损重试`, {
+                symbol,
+                positionSide,
+                originalStopPrice: stopPrice,
+                latestPrice: latest,
+                fallbackStopPrice: fallbackStop
+              })
+              retryResult = await setStopPrice(symbol, positionSide, fallbackStop)
+              if (retryResult && retryResult.ok) {
+                stopResult = { ...retryResult, fallback: true, originalStopPrice: stopPrice }
+                await sendAlertForEvent({
+                  level: 'warn',
+                  category: 'stop_loss_fallback',
+                  message: `${symbol} 初始止损失败，已用保护性回退止损`,
+                  payload: { symbol, positionSide, originalStopPrice: stopPrice, fallbackStopPrice: retryResult.stopPrice, latestPrice: latest }
+                }).catch(() => {})
+              }
+            } catch (fallbackError) {
+              global.errorLogger(`${symbol} 保护性回退止损失败:`, fallbackError?.message || fallbackError)
+            }
+          } else {
+            await sleep(Math.max(10, Number(process.env.STOP_FAILURE_RETRY_DELAY_MS || 300)))
+            retryResult = await setStopPrice(symbol, positionSide, stopPrice)
+            if (retryResult && retryResult.ok) stopResult = retryResult
+          }
+          if (!stopResult || !stopResult.ok) {
+            global.errorLogger('下单成功但止损挂单未完成，请立即人工处理:', {
+              symbol,
+              positionSide,
+              stopPrice: stopResult?.stopPrice || stopPrice,
+              detail: stopResult
+            })
+            await notifyStopLossIssue({
+              symbol,
+              positionSide,
+              stopPrice: stopResult?.stopPrice || stopPrice,
+              rolledBack: Boolean(stopResult && stopResult.rolledBack),
+              errorCode: stopResult && stopResult.errorCode,
+              reason: stopResult && stopResult.reason ? stopResult.reason : 'STOP_PLACEMENT_FAILED'
+            })
+          }
         }
       } catch (stopError) {
         global.errorLogger('下单成功但止损流程异常，请立即人工处理:', {
@@ -554,6 +694,20 @@ async function contractOrder({ symbol, positionSide, quantity, stopPrice, levera
   } catch (error) {
     orderError = orderError || error
     global.errorLogger('下单流程异常:', error?.response?.data || error?.message || error)
+  }
+  if (unknownOrderError) {
+    if (intentId) {
+      await completeOrderIntent(intentId, {
+        status: 'unknown',
+        exchangeOrderId: null,
+        errorCode: null,
+        errorMessage: unknownOrderError.message,
+        responsePayload: { clientOrderId, reason: 'ambiguous_order_status' }
+      }).catch(error => {
+        global.errorLogger('更新 unknown 订单记录失败:', error?.message || error)
+      })
+    }
+    throw unknownOrderError
   }
   if (intentId) {
     const errCode = getErrorCode(orderError)
@@ -979,6 +1133,21 @@ async function getOrderAmendment(symbol) {
   return res && res.data
 }
 
+// 按 clientOrderId 反查订单（用于下单超时/5xx 后的状态确认）
+async function getOrderByClientId(symbol, clientOrderId) {
+  if (!symbol || !clientOrderId) return null
+  const res = await contractAxios({
+    method: 'get',
+    url: '/fapi/v1/order',
+    params: {
+      symbol,
+      origClientOrderId: clientOrderId,
+      timestamp: new Date().getTime()
+    }
+  })
+  return res && res.data
+}
+
 // 账户成交历史 (USER_DATA)
 async function getUserTrades(symbol) {
   const res = await contractAxios({
@@ -1192,6 +1361,7 @@ module.exports = {
   deleteOrder,
   deleteAlgoOrder,
   getOrderAmendment,
+  getOrderByClientId,
   getUserTrades,
   getOneOpenOrders,
   getOpenOrders,

@@ -490,6 +490,133 @@ test('下单：本地幂等重复时不计入额度', async () => {
   assert.deepStrictEqual(sent, ['AUSDT', 'BUSDT', 'CUSDT'], '重复单不应占用额度')
 })
 
+
+// 前面的执行测试会重新 stub tradeJournalService/tradingParameterService；
+// 末尾新增的 contractOrder 用例需要恢复它们，避免用到没有 getTradingParameterValue/completeCalls 的桩。
+function restoreContractDeps() {
+  stubModule('services/tradingParameterService.js', {
+    getTradingParameterValue: async () => 0.001,
+    getTradingParameters: async () => ({ stop_trigger_buffer: 0.001 })
+  })
+  stubModule('services/tradeJournalService.js', {
+    buildOrderIdempotencyKey: ({ symbol, positionSide }) => `1700000000000_${symbol}${positionSide}`.toLowerCase().slice(0, 45),
+    buildClientOrderId: key => `ta_${String(key).split('_').pop().slice(0, 20)}`,
+    createOrderIntent: async payload => {
+      intentCalls.push(payload)
+      if (intentState.mode === 'throw') throw new Error('database is locked')
+      if (intentState.mode === 'duplicated') {
+        return { intentId: 'dup', duplicated: true, duplicateOrder: { intent_id: 'dup', status: 'success', exchange_order_id: '999' } }
+      }
+      return { intentId: 'intent-1', duplicated: false }
+    },
+    completeOrderIntent: async (intentId, payload) => {
+      completeCalls.push({ intentId, ...payload })
+    }
+  })
+}
+
+test('下单：网络超时且按 clientOrderId 反查不到 → unknown，不标记 failed、不挂止损', async () => {
+  restoreContractDeps()
+  resetOrderEnv()
+  process.env.ORDER_STATUS_LOOKUP_ATTEMPTS = '2'
+  process.env.ORDER_STATUS_LOOKUP_DELAY_MS = '10'
+  let algoPosts = 0
+  let orderLookups = 0
+  const { service, axiosStub } = loadContractService(call => {
+    if (call.url === '/fapi/v2/positionRisk') return [{ marginType: 'ISOLATED' }]
+    if (call.url === '/fapi/v1/leverage') return { leverage: 3 }
+    if (call.url === '/fapi/v1/premiumIndex') return PREMIUM_OK
+    if (call.method === 'post' && call.url === '/fapi/v1/order') {
+      return { __error: true, code: 'ECONNRESET', message: 'socket hang up' }
+    }
+    if (call.method === 'get' && call.url === '/fapi/v1/order') {
+      orderLookups += 1
+      return { __error: true, status: 404, data: { code: -2013, msg: 'Order does not exist' } }
+    }
+    if (call.method === 'post' && call.url === '/fapi/v1/algoOrder') {
+      algoPosts += 1
+      return { algoId: 1 }
+    }
+    return {}
+  })
+  let caught = null
+  try {
+    await service.contractOrder(BASE_ORDER)
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, '状态未知必须抛错，不能被当成明确失败')
+  assert.strictEqual(caught.code, 'ORDER_STATUS_UNKNOWN')
+  assert.strictEqual(orderLookups, 2, '应按 clientOrderId 反查并重试')
+  assert.strictEqual(completeCalls.length, 1)
+  assert.strictEqual(completeCalls[0].status, 'unknown', '不能写成 failed')
+  assert.strictEqual(algoPosts, 0, '状态未知时不得盲挂/乱挂止损')
+  assert.strictEqual(axiosStub.calls.filter(c => c.method === 'post' && c.url === '/fapi/v1/order').length, 1, '不得自动重试下单')
+})
+
+test('下单：网络超时但反查确认 FILLED → 继续挂止损并记 success', async () => {
+  restoreContractDeps()
+  resetOrderEnv()
+  process.env.ORDER_STATUS_LOOKUP_ATTEMPTS = '2'
+  process.env.ORDER_STATUS_LOOKUP_DELAY_MS = '10'
+  let orderLookups = 0
+  let algoPosts = 0
+  const { service } = loadContractService(call => {
+    if (call.url === '/fapi/v2/positionRisk') return [{ marginType: 'ISOLATED' }]
+    if (call.url === '/fapi/v1/leverage') return { leverage: 3 }
+    if (call.url === '/fapi/v1/premiumIndex') return PREMIUM_OK
+    if (call.method === 'post' && call.url === '/fapi/v1/order') {
+      return { __error: true, code: 'ECONNRESET', message: 'socket hang up' }
+    }
+    if (call.method === 'get' && call.url === '/fapi/v1/order') {
+      orderLookups += 1
+      return { orderId: 777, status: 'FILLED', executedQty: '0.001', avgPrice: '100' }
+    }
+    if (call.url === '/fapi/v1/openAlgoOrders') return []
+    if (call.method === 'post' && call.url === '/fapi/v1/algoOrder') {
+      algoPosts += 1
+      return { algoId: 88 }
+    }
+    return {}
+  })
+  const result = await service.contractOrder(BASE_ORDER)
+  assert.ok(result && result.data && result.data.orderId === 777)
+  assert.strictEqual(orderLookups, 1)
+  assert.strictEqual(algoPosts, 1, '确认成交后必须挂止损')
+  assert.strictEqual(completeCalls.length, 1)
+  assert.strictEqual(completeCalls[0].status, 'success')
+  assert.strictEqual(completeCalls[0].exchangeOrderId, 777)
+})
+
+test('下单：成交后价格快速穿越止损 → 自动改用现价±1% 回退止损重试', async () => {
+  restoreContractDeps()
+  resetOrderEnv()
+  let premiumCalls = 0
+  const algoPayloads = []
+  const { service } = loadContractService(call => {
+    if (call.url === '/fapi/v2/positionRisk') return [{ marginType: 'ISOLATED' }]
+    if (call.url === '/fapi/v1/leverage') return { leverage: 3 }
+    if (call.url === '/fapi/v1/premiumIndex') {
+      premiumCalls += 1
+      return { markPrice: premiumCalls === 1 ? '100' : '70' }
+    }
+    if (call.method === 'post' && call.url === '/fapi/v1/order') return { orderId: 555, status: 'FILLED' }
+    if (call.url === '/fapi/v1/openAlgoOrders') return []
+    if (call.method === 'post' && call.url === '/fapi/v1/algoOrder') {
+      algoPayloads.push(call.data)
+      return { algoId: 77 }
+    }
+    return {}
+  })
+  const result = await service.contractOrder(BASE_ORDER)
+  assert.ok(result && result.data && result.data.orderId === 555)
+  assert.strictEqual(algoPayloads.length, 1, '原止损被穿越后应改用回退止损挂一次')
+  assert.ok(Number(algoPayloads[0].triggerPrice) < 70, `回退止损应低于当时市价 70，实际 ${algoPayloads[0].triggerPrice}`)
+  assert.ok(alertEvents.some(item => item.category === 'stop_loss_fallback'), '应发出回退止损告警')
+  assert.strictEqual(completeCalls.length, 1)
+  assert.strictEqual(completeCalls[0].status, 'success')
+})
+
 // ================= 执行 =================
 ;(async () => {
   let failed = 0
@@ -499,7 +626,7 @@ test('下单：本地幂等重复时不计入额度', async () => {
       console.log(`PASS  ${item.name}`)
     } catch (error) {
       failed += 1
-      console.log(`FAIL  ${item.name}\n      ${error && error.message}`)
+      console.log(`FAIL  ${item.name}\n      ${error && error.stack}`)
     }
   }
   console.log(`\n${results.length - failed}/${results.length} passed`)
